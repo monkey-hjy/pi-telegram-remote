@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import secrets
 import time
@@ -9,19 +8,28 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import file_access as fs
-from . import presentation, workspace
+from . import presentation
 from .config import Refused
-from .file_controls import FileControls, Ticket
 from .rich import payload
 from .rpc import Pi
 from .sessions import Catalog, inspect
 from .telegram import TelegramError
-from .text import PRIVATE, SECRET, brief, clean, public_texts, visible_content
+from .text import brief, clean, public_texts, visible_content
 from .ui import Button as B
 from .ui import Panels, paginate
 
 log = logging.getLogger(__name__)
+
+TOOL_LABELS = {
+    "bash": "执行命令",
+    "powershell": "执行命令",
+    "read": "读取文件",
+    "write": "写入文件",
+    "edit": "编辑文件",
+    "grep": "搜索内容",
+    "find": "查找文件",
+    "ls": "列出目录",
+}
 
 
 def stamp(t):
@@ -40,6 +48,23 @@ def model_label(m):
     return " / ".join(filter(None, m)) or "未选择"
 
 
+def tool_target(tool, args):
+    if not isinstance(args, dict):
+        return ""
+    keys = (
+        ("command", "path", "pattern", "query", "url")
+        if tool in ("bash", "powershell")
+        else ("pattern", "path", "query", "command", "url")
+        if tool in ("grep", "find")
+        else ("path", "command", "pattern", "query", "url")
+    )
+    for k in keys:
+        value = args.get(k)
+        if isinstance(value, str) and value.strip():
+            return brief(value, 60)
+    return ""
+
+
 @dataclass
 class Run:
     id: str
@@ -56,9 +81,6 @@ class Run:
     stopping: bool = False
     usage: dict = field(default_factory=dict)
     nodes: deque = field(default_factory=lambda: deque(maxlen=24))
-    seen: set = field(default_factory=set)
-    waiting_since: float = 0
-    waited: float = 0
     progress: tuple | None = None
     progress_label: str = "工具进度"
     expected_tools: set = field(default_factory=set)
@@ -67,14 +89,6 @@ class Run:
     public_summary: str = ""
     public_update: str = ""
     summary_rendered: float = 0.0
-
-
-@dataclass
-class Pending:
-    run_id: str
-    plan: workspace.Edit
-    expiry: float
-    card: int
 
 
 class Bridge:
@@ -99,15 +113,14 @@ class Bridge:
         self.lock = asyncio.Lock()
         self.run = None
         self.input = None
-        self.pending = {}
-        self.authorized = {}
         self.queue = deque()
         self.deferred = {}
         self.simple = state.get("simple", False)
         self.tg.simple = self.simple
-        self.scope = (self.tg.bot_id, self.cfg.owner)
+        self.bot_id = self.tg.bot_id
+        self.active_chat = self.cfg.owner
+        self.scope = (self.bot_id, self.active_chat)
         self.next_cleanup = 0.0
-        self.files = FileControls(self)
 
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
         return await self.ui.show(self.epoch, text, rows, mid, blocks=blocks)
@@ -194,14 +207,12 @@ class Bridge:
     async def home(self, mid=None, note=""):
         model = model_label(model_key(self.info.get("model")))
         name = brief(self.info.get("sessionName") or "新任务", 64)
-        mode = (
-            "受信工作区"
-            if self.project.trusted
-            else "审批后可改工作树"
-            if self.project.writable
-            else "项目内只读"
+        text = (
+            f"Pi 控制台　·　{self.project.name}\n"
+            f"{name}　｜　{self.run.phase if self.run else '空闲'}\n"
+            f"模型：{model}\n"
+            f"推理：{self.info.get('thinkingLevel', '—')}　｜　直接执行（Pi 原生权限）"
         )
-        text = f"Pi 控制台　·　{self.project.name}\n{name}　｜　{self.run.phase if self.run else '空闲'}\n模型：{model}\n推理：{self.info.get('thinkingLevel', '—')}　｜　{mode}"
         if self.deferred:
             text += "\n有设置将在下个任务生效。"
         if note:
@@ -213,7 +224,6 @@ class Bridge:
                 [B("历史任务", "history"), B("会话节点", "nodes")],
                 [B("新建任务", "projects"), B("任务改名", "rename")],
                 [B("最近答复", "last"), B("释放给电脑", "release")],
-                [B("文件权限", "fs-manage")],
                 [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")],
             ],
             mid,
@@ -444,15 +454,6 @@ class Bridge:
             return await self.tg.card("请发一句纠正方向的话；不会撤销已经执行的操作。")
         if op == "stop":
             return await self.stop(arg)
-        if op.startswith("fs-"):
-            return await self.files.action(op, arg, mid)
-        if op == "approval-detail":
-            a = self.pending.get(arg[1])
-            if not self.run or not a or a.run_id != self.run.id or a.card != mid:
-                raise Refused("审批已失效。")
-            return await self.approval_view(arg, a, True)
-        if op in ("allow", "deny"):
-            return await self.decision(arg, op == "allow")
         raise Refused("不支持的操作。")
 
     async def update(self, u):
@@ -461,13 +462,34 @@ class Bridge:
             msg = (cb or {}).get("message", {}) if cb else u.get("message", {})
             author = (cb or msg).get("from", {})
             chat = msg.get("chat", {})
+            uid = author.get("id")
+            cid = chat.get("id")
             if (
-                author.get("id") != self.cfg.owner
-                or chat.get("id") != self.cfg.owner
+                uid not in self.cfg.allowlist
+                or cid != uid
                 or chat.get("type") != "private"
                 or author.get("is_bot")
             ):
                 return
+            if self.run and cid != self.active_chat:
+                if cb:
+                    await self.tg.call(
+                        "answerCallbackQuery",
+                        callback_query_id=cb["id"],
+                        text="当前有其他白名单用户的任务运行中，请稍后再试。",
+                        show_alert=True,
+                    )
+                else:
+                    await self.tg.call(
+                        "sendMessage",
+                        chat_id=cid,
+                        text="当前有其他白名单用户的任务运行中，请稍后再试。",
+                    )
+                return
+            if cid != self.active_chat:
+                self.active_chat = cid
+                self.tg.owner = cid
+                self.scope = (self.bot_id, cid)
             if cb:
                 try:
                     b = self.ui.resolve(
@@ -480,7 +502,6 @@ class Bridge:
                         text=str(e),
                         show_alert=True,
                     )
-                # Do not authorize an approval if Telegram can no longer confirm this interaction.
                 await self.tg.call("answerCallbackQuery", callback_query_id=cb["id"])
                 return await self.action(b, msg["message_id"])
             text = (msg.get("text") or "").strip()
@@ -494,13 +515,11 @@ class Bridge:
                     "stop": "停止当前任务",
                     "release": "释放给电脑",
                     "richcheck": "验证 Telegram 原生富消息",
-                    "permissions": "管理或撤销文件权限",
-                    "grant": "主动授权目录",
                 }
                 with suppress(TelegramError):
                     await self.tg.call(
                         "setMyCommands",
-                        scope={"type": "chat", "chat_id": self.cfg.owner},
+                        scope={"type": "chat", "chat_id": self.active_chat},
                         commands=[
                             {"command": k, "description": v}
                             for k, v in commands.items()
@@ -515,14 +534,11 @@ class Bridge:
                 except TelegramError as e:
                     verdict = f"自检未确认（Telegram {e.code}）；没有重发测试样本。"
                 return await self.tg.card(verdict)
-            if text == "/permissions":
+            if text in ("/permissions", "/grant") or text.startswith("/grant "):
                 self.input = None
-                return await self.files.management()
-            if text == "/grant":
-                return await self.files.action("fs-new", None, None)
-            if text.startswith("/grant "):
-                self.input = None
-                return await self.files.direct(text[7:].strip())
+                return await self.tg.card(
+                    "当前为 Pi 原生权限模式，所有 Agent 可执行的操作均可直接运行，无需单独文件授权。"
+                )
             if text == "/stop":
                 return await self.stop(self.run.id if self.run else None)
             if text == "/release":
@@ -534,16 +550,6 @@ class Bridge:
             if text.startswith(("继续：", "继续:")):
                 self.input = None
                 return await self.history(text[3:].strip())
-            if SECRET.search(text) or PRIVATE.search(text):
-                raise Refused("内容中含疑似凭据；没有转发给 Pi。请先移除。")
-            if self.input and self.input[0] == "fs-path":
-                _, scope = self.input
-                self.input = None
-                if scope != self.files.scope():
-                    raise Refused("项目已切换，请重新授权。")
-                return await self.files.direct(text)
-            if text.startswith(("/", "!")):
-                raise Refused("不转发终端命令；请用 /menu 或发送自然语言任务。")
             if self.input:
                 op, key = self.input
                 self.input = None
@@ -570,8 +576,7 @@ class Bridge:
 
     def status(self, r):
         now = time.monotonic()
-        waiting = r.waited + (now - r.waiting_since if r.waiting_since else 0)
-        phase = "正在停止" if r.stopping else "等待审批" if self.pending else r.phase
+        phase = "正在停止" if r.stopping else r.phase
         count = r.usage.get("totalTokens")
         usage = "未上报" if count is None else f"{count:,}"
         bar = ""
@@ -579,10 +584,7 @@ class Bridge:
             done, total = r.progress
             n = done * 8 // total
             bar = f"　{r.progress_label} {done}/{total} " + ("━" * n + "░" * (8 - n))
-        text = f"● {r.title}\n{self.project.name}　·　第 {r.turns} 轮\n{phase}{bar}\n耗时 {duration(now - r.start)}　·　tokens {usage}"
-        if waiting:
-            text += "　·　等审批 " + duration(waiting)
-        return text
+        return f"● {r.title}\n{self.project.name}　·　第 {r.turns} 轮\n{phase}{bar}\n耗时 {duration(now - r.start)}　·　tokens {usage}"
 
     async def show_run(self, r):
         status = self.status(r)
@@ -629,7 +631,6 @@ class Bridge:
         try:
             response = await self.pi.ask("prompt", message=text)
         except (Refused, OSError):
-            # Acceptance is ambiguous on a lost response. Do not reuse this worker or replay the prompt.
             await self.finish("中断，待核实", with_stats=False)
             await self.release(False)
             raise
@@ -642,180 +643,19 @@ class Bridge:
             raise Refused("没有对应的运行中任务。")
         r.stopping = True
         self.queue.clear()
-        await self.expire_grants(True)
-        for aid in list(self.pending):
-            await self.decision((r.id, aid), False, "停止任务")
         with suppress(TelegramError):
             await self.show_run(r)
-        await self.pi.ask("abort")  # Only agent_settled confirms termination.
+        await self.pi.ask("abort")
 
     async def tool(self, e):
+        """取消无交互终端无法应答的第三方扩展对话框，避免 Pi 进程卡死。"""
         rid = e.get("id")
         method = e.get("method")
-        r = self.run
         if not rid or method not in ("input", "confirm", "select", "editor"):
             return
-        if method != "input" or e.get("title") != "PI_REMOTE_TOOL_V1":
-            await self.pi.send(
-                {"type": "extension_ui_response", "id": rid, "cancelled": True}
-            )
-            return
-        if not r or r.stopping or rid in r.seen:
-            return await self.pi.answer(rid, False, "过期或重复请求。")
-        r.seen.add(rid)
-        deadline = e.get("_received", time.monotonic()) + 300
-        try:
-            src = e.get("placeholder", "")
-            if not isinstance(src, str) or len(src) > 65536:
-                raise Refused("工具参数过长。")
-            req = json.loads(src)
-            op = req["op"]
-            args = req["args"]
-            if not isinstance(args, dict):
-                raise Refused("工具参数无效。")
-            if op == "fs":
-                return await self.files.begin(rid, args, deadline)
-            if op == "apply":
-                await self.expire_grants()
-                grant = self.authorized.pop(args.get("grant"), None)
-                if (
-                    not grant
-                    or grant.run_id != r.id
-                    or time.monotonic() >= grant.expiry
-                    or self.pi.dead
-                ):
-                    raise Refused("授权已失效，未写入。")
-                if isinstance(grant, Ticket):
-                    return await self.files.redeem(rid, grant)
-                ok = False
-                try:
-                    fs.policy(
-                        self.cfg,
-                        self.project,
-                        fs.canonical(self.project, grant.plan.path),
-                        "write",
-                        reviewed=True,
-                    )
-                    workspace.apply(self.project, grant.plan)
-                    ok = True
-                    result = "已批准并写入隔离工作树"
-                except (ValueError, OSError) as exc:
-                    result = (
-                        str(exc)
-                        if isinstance(exc, Refused)
-                        else "写入结果待核实，不重试"
-                    )
-                self.db.decision(r.id, result)
-                self.db.untrack_card(grant.card)
-                r.nodes.append(result + "：" + brief(grant.plan.path, 60))
-                try:
-                    await self.pi.answer(rid, ok, result)
-                finally:
-                    with suppress(TelegramError):
-                        await self.panel(
-                            f"{result}\n{self.project.name} · {grant.plan.path}",
-                            [],
-                            grant.card,
-                        )
-                return
-            if op != "replace" or len(self.pending) >= 4:
-                raise Refused("不允许的工具或待审批过多。")
-            target = fs.canonical(self.project, args.get("path"))
-            fs.policy(self.cfg, self.project, target, "write", reviewed=True)
-            plan = workspace.prepare(self.project, args)
-            key = (r.id, rid)
-            a = Pending(r.id, plan, deadline, 0)
-            a.card = await self.approval_view(key, a)
-            self.pending[rid] = a
-            self.db.track_card(a.card)
-            if not r.waiting_since:
-                r.waiting_since = time.monotonic()
-            r.nodes.append("等待审批：" + brief(plan.path, 65))
-        except (OSError, ValueError, KeyError, TypeError, TelegramError) as exc:
-            await self.pi.answer(
-                rid,
-                False,
-                str(exc)
-                if isinstance(exc, Refused)
-                else "无法安全读取、展示或审批该请求。",
-            )
-
-    async def approval_view(self, key, a, expanded=False):
-        remaining = max(0, int(a.expiry - time.monotonic()))
-        if not remaining:
-            raise Refused("审批已过期。")
-        diff = a.plan.diff
-        short = len(diff) < 480
-        body = (
-            f"🟠 等你批准　·　修改一个文件\n{self.project.name}　｜　{self.run.title}\n目标：{a.plan.path}\n"
-            f"仅改隔离工作树；不提交、不推送、不部署。剩余 {duration(remaining)}。"
+        await self.pi.send(
+            {"type": "extension_ui_response", "id": rid, "cancelled": True}
         )
-        blocks = presentation.panel_blocks(body)
-        actions = []
-        if short or expanded:
-            blocks.append({"type": "pre", "language": "diff", "text": clean(diff)})
-            body += "\n\n" + diff
-            actions.append(B("仅允许这一次", "allow", key, "success"))
-        else:
-            body += "\n有较长差异；请先查看完整改动，再决定是否允许。"
-            blocks = presentation.panel_blocks(body)
-            actions.append(B("查看完整差异", "approval-detail", key, "primary"))
-        actions.append(B("拒绝", "deny", key, "danger"))
-        return await self.panel(
-            body,
-            [actions, [B("停止任务", "stop", key[0])]],
-            a.card or None,
-            blocks=blocks,
-        )
-
-    async def decision(self, key, allow, reason="拒绝"):
-        run_id, rid = key
-        a = self.pending.get(rid)
-        r = self.run
-        if not a or not r or a.run_id != run_id or r.id != run_id:
-            raise Refused("审批已处理或属于其他任务。")
-        if allow and isinstance(a, Ticket) and a.needs_preview and not a.manifest:
-            raise Refused("请先检查本次操作的目录范围。")
-        del self.pending[
-            rid
-        ]  # Consume before side effects, even if reply delivery fails.
-        if not self.pending and r.waiting_since:
-            r.waited += time.monotonic() - r.waiting_since
-            r.waiting_since = 0
-        grant = None
-        result = reason
-        if time.monotonic() >= a.expiry:
-            result = "已超时，未执行"
-        elif self.pi.dead or r.stopping:
-            result = "运行已停止，不执行"
-        elif allow:
-            # Second phase: only the still-live, waiting extension can redeem this nonce.
-            # A delayed tap after a Pi-side cancellation can never write by itself.
-            grant = secrets.token_urlsafe(24)
-            a.expiry = min(a.expiry, time.monotonic() + 30)
-            self.authorized[grant] = a
-            result = "已批准，等待 Pi 确认"
-        self.db.decision(r.id, result)
-        if not grant:
-            self.db.untrack_card(a.card)
-        r.nodes.append(result + "：" + brief(a.plan.path, 60))
-        try:
-            if not self.pi.dead:
-                await self.pi.answer(rid, bool(grant), grant or result)
-        finally:
-            with suppress(TelegramError):
-                await self.panel(
-                    f"{result}\n{self.project.name} · {a.plan.path}", [], a.card
-                )
-
-    async def expire_grants(self, all_grants=False):
-        for nonce, a in list(self.authorized.items()):
-            if all_grants or time.monotonic() >= a.expiry:
-                del self.authorized[nonce]
-                if a.card:
-                    self.db.untrack_card(a.card)
-                    with suppress(TelegramError):
-                        await self.panel("授权已失效，未执行。", [], a.card)
 
     async def events(self, pi):
         while True:
@@ -858,23 +698,14 @@ class Bridge:
                         r.draft = (r.draft + e.get("text", ""))[:9000]
                     elif kind in ("tool_execution_start", "tool_execution_end"):
                         tool = e.get("toolName", "")
-                        label = {
-                            "project_list": "列出目录",
-                            "project_read": "读取文件",
-                            "project_replace": "拟议修改",
-                            "project_fs": "文件操作",
-                        }.get(tool, "项目工具")
+                        label = TOOL_LABELS.get(tool) or brief(tool, 32) or "工具"
+                        target = tool_target(tool, e.get("args"))
                         r.phase = (
-                            (
-                                label
-                                + " "
-                                + brief((e.get("args") or {}).get("path", ""), 60)
-                            )
+                            (f"{label} {target}".strip())
                             if kind.endswith("start")
                             else label
                             + ("：失败或被拒绝" if e.get("isError") else "：结束")
                         )
-                        r.phase = r.phase.strip()
                         r.nodes.append(r.phase)
                         if r.expected_tools:
                             if (
@@ -963,10 +794,6 @@ class Bridge:
         r = self.run
         if not r:
             return
-        for rid in list(self.pending):
-            with suppress(Refused, OSError):
-                await self.decision((r.id, rid), False, "任务结束，审批失效")
-        await self.expire_grants(True)
         self.run = None
         self.db.end(r.id, status, cleanup="uncertain")
         self.ui.forget(r.card)
@@ -988,7 +815,7 @@ class Bridge:
             error=r.error,
             turns=r.turns,
             elapsed=duration(time.monotonic() - r.start),
-            waited=duration(r.waited),
+            waited="00:00",
             usage=r.usage,
             session=stats.get("tokens") or {},
         )
@@ -1032,27 +859,20 @@ class Bridge:
                 r = self.run
                 if not r:
                     continue
-                await self.expire_grants()
-                for rid, a in list(self.pending.items()):
-                    if time.monotonic() >= a.expiry:
-                        with suppress(Refused, OSError):
-                            await self.decision((r.id, rid), False, "超时")
                 with suppress(TelegramError):
                     await self.show_run(r)
                 if (
                     r.preview
                     and not self.simple
-                    and not self.pending
                     and r.draft
                     and r.draft != r.last_draft
                 ):
-                    # Do not send a partial line: it might split a credential in the middle.
                     complete = r.draft.rpartition("\n")[0]
                     if complete:
                         try:
                             await self.tg.call(
                                 "sendRichMessageDraft",
-                                chat_id=self.cfg.owner,
+                                chat_id=self.active_chat,
                                 draft_id=r.card,
                                 rich_message=payload(
                                     [presentation.para(clean(complete)[:3000])],
@@ -1073,12 +893,6 @@ class Bridge:
             if interrupted:
                 r = self.run
                 self.queue.clear()
-                for a in self.pending.values():
-                    with suppress(TelegramError):
-                        await self.panel("服务已停止，本次审批失效。", [], a.card)
-                        self.db.untrack_card(a.card)
-                self.pending.clear()
-                await self.expire_grants(True)
                 self.run = None
                 self.db.end(r.id, "中断，待核实", cleanup="interrupt")
                 self.ui.forget(r.card)
@@ -1089,7 +903,6 @@ class Bridge:
         ident = update.get("update_id")
         if type(ident) is not int or ident < self.db.get("offset", 0):
             return
-        # At-most-once across crashes; never replay a possibly accepted prompt/approval.
         self.db.set("offset", ident + 1)
         try:
             await self.update(update)
@@ -1101,10 +914,11 @@ class Bridge:
     async def serve(self):
         with self.db.lease("bridge-service"):
             me = await self.tg.call("getMe")
-            self.scope = (me["id"], self.cfg.owner)
-            if me["id"] == self.cfg.owner:
+            self.bot_id = me["id"]
+            self.scope = (self.bot_id, self.active_chat)
+            if me["id"] in self.cfg.allowlist:
                 raise Refused(
-                    "owner_id 填成了 Bot 自己的 ID。请在配置里改成你本人 Telegram 账号的数字 ID，不是 Token 冒号前的数字。"
+                    "白名单中包含了 Bot 自己的 ID。请在配置里改成个人 Telegram 账号的数字 ID，不是 Token 冒号前的数字。"
                 )
             if (await self.tg.call("getWebhookInfo")).get("url"):
                 raise Refused(

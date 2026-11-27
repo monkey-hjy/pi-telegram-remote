@@ -1,4 +1,4 @@
-"""Pi JSONL subprocess. Command replies and lifecycle events are separate channels."""
+"""Pi JSONL RPC 子进程管理：放开 Pi 自身全部原生工具与扩展能力，仅保留控制面与思考摘要桥接。"""
 
 import asyncio
 import contextlib
@@ -12,16 +12,12 @@ from .config import Refused
 from .text import brief
 
 EXT = Path(__file__).with_name("tools.ts").resolve()
-FLAGS = [
-    "--offline",
-    "--no-approve",
-    "--no-builtin-tools",
-    "--no-mcp",
-    "--no-extensions",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-themes",
-    "--no-context-files",
+REQUIRED_FLAGS = [
+    "--mode",
+    "--extension",
+    "--session-id",
+    "--session-dir",
+    "--append-system-prompt",
 ]
 
 
@@ -33,35 +29,24 @@ class Pi:
         self.reader = None
         self.ready = None
         self.dead = False
+        self.marker = "PI_REMOTE_READY_V3"
 
     async def start(self, config, project, sid, file, lease):
-        names = ["project_fs", "project_list", "project_read"] + (
-            ["project_replace"] if project.writable else []
-        )
-        self.marker = "PI_REMOTE_READY_V2:" + ",".join(names)
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k != "TELEGRAM_BOT_TOKEN"
-            and not k.startswith(("PI_", "NODE_OPTIONS", "NODE_PATH"))
-        }
+        # 仅剥离 Telegram Bot Token，保留宿主机环境以与桌面端 Pi 行为一致。
+        env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
         env.update(
-            PI_OFFLINE="1",
             PI_SKIP_VERSION_CHECK="1",
             PI_CODING_AGENT_DIR=str(config.agent),
-            PI_REMOTE_REVIEWED=str(int(project.writable)),
         )
         argv = [
             config.pi,
             "--mode",
             "rpc",
-            *FLAGS,
             "--extension",
             str(EXT),
-            "--tools",
-            ",".join(names),
+            *config.pi_extra_args,
             "--append-system-prompt",
-            "You are working through a single-owner mobile interface. Use only the listed tools. For absolute paths outside the workspace, request the actual operation via project_fs; the bridge checks OS access and asks the owner. Use project_fs for create/write/mkdir, reversible trash and no-overwrite move (destination includes the final name). Trusted workspaces and explicitly granted full-management directories do not need repeated approval; source and destination permissions are independent. Respect explicit project modes. No shell, elevation, Git push or deployment is available here. Never report running tests or making a change that has not actually completed. Ask for a smaller change if a file cannot be safely reviewed.",
+            "You are working through a Telegram remote interface. Use your configured Pi tools directly to complete requests. Never report running a command, test, or change that has not actually completed.",
             "--session-dir",
             str(project.sessions),
             *(["--session", str(file)] if file else ["--session-id", sid]),
@@ -79,7 +64,7 @@ class Pi:
         )
         self.reader = asyncio.create_task(self._read())
         try:
-            await asyncio.wait_for(self.ready, 12)
+            await asyncio.wait_for(self.ready, 15)
             data = await self.ask("get_state")
             target = Path(data.get("sessionFile") or "/")
             if (
@@ -92,7 +77,7 @@ class Pi:
             return data
         except TimeoutError:
             await self.close()
-            raise Refused("未收到受限工具握手，请检查 Pi 版本和受信扩展。") from None
+            raise Refused("未收到 Pi RPC 扩展就绪握手，请检查 Pi 版本和配置。") from None
         except BaseException:
             await self.close()
             raise

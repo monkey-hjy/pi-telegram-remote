@@ -1,15 +1,13 @@
-"""Only the local operator, not the Telegram user or the model, defines these roots."""
+"""配置加载与基本校验：工具与文件系统权限完全交由底层 Pi 控制。"""
 
-import os
 import re
-import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 
 class Refused(ValueError):
-    """Safe, user-facing refusal (never put secrets or raw RPC records in it)."""
+    """面向用户的安全拒绝提示（不包含凭据或原始 RPC 数据）。"""
 
 
 @dataclass(frozen=True)
@@ -17,8 +15,6 @@ class Project:
     name: str
     root: Path
     sessions: Path
-    writable: bool = False  # legacy reviewed-worktree mode
-    trusted: bool = False
 
 
 @dataclass(frozen=True)
@@ -29,8 +25,20 @@ class Config:
     agent: Path
     projects: dict[str, Project]
     preview: bool = False
-    protected_paths: tuple[Path, ...] = ()
+    pi_extra_args: tuple[str, ...] = ()
     config_file: Path | None = None
+    bot_token: str = ""
+    allowed_users: tuple[int, ...] = ()
+
+    @property
+    def allowlist(self) -> tuple[int, ...]:
+        if not self.allowed_users:
+            return (self.owner,)
+        return (
+            self.allowed_users
+            if self.owner in self.allowed_users
+            else (self.owner, *self.allowed_users)
+        )
 
 
 def expanded(value):
@@ -40,47 +48,66 @@ def expanded(value):
     return p.resolve()
 
 
-def linked_worktree(root):
-    if not (root / ".git").is_file() or (root / ".git").is_symlink():
-        return False
-    try:
-        # Query Git's own topology; a text file called .git is not sufficient.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-dir",
-                "--git-common-dir",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-            env=env,
-        )
-        top, gitdir, common = (Path(x).resolve() for x in result.stdout.splitlines())
-        return (
-            top == root and gitdir != common and gitdir.parent == common / "worktrees"
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-
-
 def overlaps(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _extra_args(data):
+    raw = data.get("pi_extra_args")
+    pi_section = data.get("pi")
+    if raw is None and isinstance(pi_section, dict):
+        raw = pi_section.get("extra_args")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v for v in raw):
+        raise Refused("pi_extra_args / [pi].extra_args 必须是非空字符串数组。")
+    return tuple(raw)
+
+
+def _bot_token(data):
+    tg = data.get("telegram") if isinstance(data.get("telegram"), dict) else {}
+    raw = data.get("bot_token") if "bot_token" in data else tg.get("bot_token", "")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise Refused("bot_token 必须是字符串。")
+    return raw.strip()
+
+
+def _allowed_users(data):
+    tg = data.get("telegram") if isinstance(data.get("telegram"), dict) else {}
+    raw_owner = data.get("owner_id") if "owner_id" in data else tg.get("owner_id")
+    raw_list = (
+        data.get("allowed_user_ids")
+        if "allowed_user_ids" in data
+        else tg.get("allowed_user_ids")
+    )
+    ids = []
+    if raw_owner is not None:
+        if type(raw_owner) is not int or raw_owner < 0:
+            raise Refused("owner_id 必须是正整数 Telegram 数字用户 ID。")
+        if raw_owner > 0:
+            ids.append(raw_owner)
+    if raw_list is not None:
+        if not isinstance(raw_list, list) or not all(
+            type(v) is int and v > 0 for v in raw_list
+        ):
+            raise Refused("allowed_user_ids 必须是正整数 Telegram 数字用户 ID 数组。")
+        for uid in raw_list:
+            if uid not in ids:
+                ids.append(uid)
+    if not ids:
+        raise Refused(
+            "请在配置文件中设置 allowed_user_ids（或 owner_id），填写允许私聊的 Telegram 数字用户 ID。"
+        )
+    return ids[0], tuple(ids)
 
 
 def load(path):
     with open(path, "rb") as f:
         d = tomllib.load(f)
-    owner = d.get("owner_id")
-    if type(owner) is not int or owner <= 0:
-        raise Refused("请配置自己的 Telegram 数字 owner_id。")
+    owner, allowed_users = _allowed_users(d)
+    bot_token = _bot_token(d)
     state = expanded(d.get("state_dir", "~/.local/state/pi-telegram-remote"))
     agent = expanded(d.get("agent_dir", "~/.pi/agent"))
     projects = {}
@@ -93,45 +120,17 @@ def load(path):
             or name in projects
         ):
             raise Refused("项目名为空、过长或重复。")
-        if (
-            not root.is_dir()
-            or overlaps(root, state)
-            or overlaps(root, agent)
-            or any(overlaps(root, p.root) for p in projects.values())
-        ):
-            raise Refused(f"项目 {name} 不存在，或与其他项目、状态目录、Pi 配置重叠。")
-        mode = entry.get("mode", "read-only")  # Older configs may omit the mode.
-        if mode not in ("workspace", "read-only", "reviewed-worktree"):
-            raise Refused(
-                f"{name}：项目模式须为 workspace、read-only 或 reviewed-worktree。"
-            )
-        if mode == "reviewed-worktree" and not linked_worktree(root):
-            raise Refused(f"{name}：reviewed-worktree 需要独立 Git linked worktree。")
-        if mode == "workspace" and (root in (Path.home(), Path("/"))):
-            raise Refused("受信工作区须为专用子目录，不能是主目录或整个文件系统。")
+        if not root.is_dir():
+            raise Refused(f"项目 {name} 的目录不存在。")
+        if root == state or root == agent:
+            raise Refused(f"项目 {name} 不能直接指向状态目录或 Pi 配置目录。")
         encoded = "--" + re.sub(r"[/\\:]", "-", str(root).lstrip("/")) + "--"
         sessions = expanded(entry.get("session_dir", agent / "sessions" / encoded))
-        if overlaps(root, sessions) or overlaps(state, sessions):
-            raise Refused("会话目录须在工作区、桥接状态目录之外。")
-        projects[name] = Project(
-            name, root, sessions, mode == "reviewed-worktree", mode == "workspace"
-        )
-    if not projects or any(
-        overlaps(p.root, q.sessions)
-        for p in projects.values()
-        for q in projects.values()
-    ):
-        raise Refused("需要至少一个项目，项目不能覆盖会话存储。")
-    permissions = d.get("permissions", {})
-    if not isinstance(permissions, dict) or set(permissions) - {"protected_paths"}:
-        raise Refused(
-            "permissions 只支持 protected_paths；项目外申请不需要预登记目录。"
-        )
-    protected = permissions.get("protected_paths", [])
-    if not isinstance(protected, list) or not all(
-        isinstance(v, str) and v for v in protected
-    ):
-        raise Refused("protected_paths 必须是绝对路径数组。")
+        if root == sessions or overlaps(state, sessions):
+            raise Refused("会话目录不能与项目根相同，也不能与桥接状态目录重叠。")
+        projects[name] = Project(name, root, sessions)
+    if not projects:
+        raise Refused("需要至少配置一个项目。")
     return Config(
         owner,
         d.get("pi_bin", "pi"),
@@ -139,6 +138,8 @@ def load(path):
         agent,
         projects,
         d.get("live_preview") is True,
-        tuple(expanded(v) for v in protected),
+        _extra_args(d),
         Path(path).resolve(),
+        bot_token,
+        allowed_users,
     )

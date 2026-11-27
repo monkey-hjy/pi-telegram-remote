@@ -106,27 +106,21 @@ def report(
         else "用量未上报"
     )
     yield para(f"用时 {elapsed}　·　{turns} 轮　·　{token_label}")
-    yield details(
-        "用量与耗时",
-        [
-            grid(
-                ("指标", "数值"),
-                [
-                    ("本任务 tokens", count(usage, "totalTokens")),
-                    ("会话累计 tokens", count(session, "total")),
-                    (
-                        "输入 / 输出",
-                        f"{count(usage, 'input')} / {count(usage, 'output')}",
-                    ),
-                    (
-                        "缓存读 / 写",
-                        f"{count(usage, 'cacheRead')} / {count(usage, 'cacheWrite')}",
-                    ),
-                    ("等待审批", waited),
-                ],
-            )
-        ],
-    )
+    rows = [
+        ("本任务 tokens", count(usage, "totalTokens")),
+        ("会话累计 tokens", count(session, "total")),
+        (
+            "输入 / 输出",
+            f"{count(usage, 'input')} / {count(usage, 'output')}",
+        ),
+        (
+            "缓存读 / 写",
+            f"{count(usage, 'cacheRead')} / {count(usage, 'cacheWrite')}",
+        ),
+    ]
+    if waited and waited != "00:00":
+        rows.append(("等待审批", waited))
+    yield details("用量与耗时", [grid(("指标", "数值"), rows)])
 
 
 def probe_blocks(stage):

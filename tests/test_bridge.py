@@ -1,6 +1,4 @@
-import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -25,23 +23,6 @@ class Phone(unittest.IsolatedAsyncioTestCase):
     async def tap(self, mid, label):
         await self.b.update(click(self.tg.button(mid, label), mid))
 
-    async def request(self, rid, op, args):
-        await self.b.tool(
-            {
-                "type": "extension_ui_request",
-                "id": rid,
-                "method": "input",
-                "title": "PI_REMOTE_TOOL_V1",
-                "placeholder": json.dumps({"op": op, "args": args}),
-            }
-        )
-
-    async def plan(self, rid="req"):
-        await self.request(
-            rid, "replace", {"path": "sample.txt", "old": "old", "new": "new"}
-        )
-        return self.b.pending[rid].card
-
     async def test_owner_and_private_only(self):
         for u in [
             message("hello", owner=999),
@@ -55,6 +36,8 @@ class Phone(unittest.IsolatedAsyncioTestCase):
     async def test_menu_real_options_and_stale_callback(self):
         await self.b.update(message("/menu"))
         card = self.tg.counter
+        self.assertIn("直接执行（Pi 原生权限）", self.tg.visible(card))
+        self.assertNotIn("文件权限", str(self.tg.messages[card]["reply_markup"]))
         await self.tap(card, "模型")
         key = self.tg.button(card, "beta")
         self.assertLessEqual(len(key.encode()), 64)
@@ -85,7 +68,7 @@ class Phone(unittest.IsolatedAsyncioTestCase):
         await self.b.update(message("/release"))
         self.assertTrue(self.st.released(inspect(self.p, s.file)))
 
-    async def test_accepted_not_complete_usage_and_progress(self):
+    async def test_accepted_not_complete_usage_and_native_tool_progress(self):
         await self.b.update(message("检查"))
         r = self.b.run
         pi = self.b.pi
@@ -109,16 +92,30 @@ class Phone(unittest.IsolatedAsyncioTestCase):
                 },
             },
             {
-                "type": "tool_execution_end",
-                "toolName": "project_read",
+                "type": "tool_execution_start",
+                "toolName": "bash",
                 "toolCallId": "a",
+                "args": {"command": "git status"},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "bash",
+                "toolCallId": "a",
+            },
+            {
+                "type": "tool_execution_start",
+                "toolName": "mcp__demo__ping",
+                "toolCallId": "b",
+                "args": {"query": "health"},
             },
             {"type": "agent_end", "willRetry": True},
         ]:
             pi.events.put_nowait(ev)
-        await until(lambda: r.progress == (1, 2))
+        await until(lambda: r.progress == (1, 2) and "mcp__demo__ping" in r.phase)
         self.assertIs(self.b.run, r)
         self.assertIn("1/2", self.b.status(r))
+        self.assertIn("执行命令 git status", list(r.nodes))
+        self.assertIn("mcp__demo__ping health", r.phase)
         self.assertEqual(len(self.tg.messages), 1)
         pi.events.put_nowait(
             {
@@ -135,10 +132,11 @@ class Phone(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(r.card, self.tg.messages)
         self.assertNotIn("do not send", str(self.tg.messages))
         self.assertIn("'type': 'table'", str(self.tg.messages))
+        self.assertNotIn("等待审批", self.tg.visible(self.tg.counter))
         self.assertIn("15", self.tg.visible(self.tg.counter))
         self.assertIn("99", self.tg.visible(self.tg.counter))
 
-    async def test_stop_is_confirmed_and_blocked_unknown_dialogs(self):
+    async def test_stop_is_confirmed_and_unknown_dialogs_cancelled(self):
         await self.b.update(message("任务"))
         r = self.b.run
         pi = self.b.pi
@@ -165,57 +163,6 @@ class Phone(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len([k for k, _ in pi.calls if k == "prompt"]) == 2)
         self.assertEqual(pi.state["model"]["id"], "beta")
 
-    async def test_two_phase_one_use_approval(self):
-        await self.b.update(message("修改"))
-        mid = await self.plan()
-        f = self.p.root / "sample.txt"
-        key = self.tg.button(mid, "仅允许这一次")
-        await self.b.update(click(key, mid, owner=999))
-        self.assertNotIn("req", self.b.pi.responses)
-        self.assertIn("old", f.read_text())
-        await self.b.update(click(key, mid))
-        ok, grant = self.b.pi.responses["req"]
-        self.assertTrue(ok)
-        self.assertIn("old", f.read_text())
-        await self.b.update(click(key, mid))
-        self.assertEqual(len(self.b.authorized), 1)
-        await self.request("receipt", "apply", {"grant": grant})
-        self.assertEqual(f.read_text(), "value=new\n")
-        self.assertTrue(self.b.pi.responses["receipt"][0])
-        await self.request("again", "apply", {"grant": grant})
-        self.assertFalse(self.b.pi.responses["again"][0])
-        self.assertEqual(
-            (self.p.root.parent / "repo" / "sample.txt").read_text(), "value=old\n"
-        )
-
-    async def test_denied_expired_and_file_changed(self):
-        await self.b.update(message("修改"))
-        mid = await self.plan("one")
-        await self.tap(mid, "拒绝")
-        self.assertFalse(self.b.pi.responses["one"][0])
-        mid = await self.plan("two")
-        self.b.pending["two"].expiry = time.monotonic() - 1
-        await self.tap(mid, "仅允许这一次")
-        self.assertFalse(self.b.pi.responses["two"][0])
-        mid = await self.plan("three")
-        await self.tap(mid, "仅允许这一次")
-        grant = self.b.pi.responses["three"][1]
-        f = self.p.root / "sample.txt"
-        f.write_text("other user")
-        await self.request("redeem", "apply", {"grant": grant})
-        self.assertFalse(self.b.pi.responses["redeem"][0])
-        self.assertEqual(f.read_text(), "other user")
-
-    async def test_disconnect_invalidates_grant(self):
-        await self.b.update(message("修改"))
-        mid = await self.plan()
-        await self.tap(mid, "仅允许这一次")
-        self.b.pi.dead = True
-        self.b.pi.events.put_nowait({"type": "disconnected"})
-        await until(lambda: self.b.run is None)
-        self.assertFalse(self.b.authorized)
-        self.assertEqual((self.p.root / "sample.txt").read_text(), "value=old\n")
-
     async def test_updates_deduplicated(self):
         event = {"update_id": 7, **message("一次")}
         await self.b.dispatch(event)
@@ -223,21 +170,6 @@ class Phone(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.st.get("offset"), 8)
         self.assertFalse(self.b.queue)
         self.assertEqual(len([k for k, _ in self.b.pi.calls if k == "prompt"]), 1)
-
-    async def test_long_change_requires_expanding_diff_before_approval(self):
-        await self.b.update(message("修改"))
-        text = "长" * 300
-        await self.request(
-            "long", "replace", {"path": "sample.txt", "old": "old", "new": text}
-        )
-        mid = self.b.pending["long"].card
-        self.assertNotIn("仅允许这一次", str(self.tg.messages[mid]["reply_markup"]))
-        self.assertIn(mid, self.st.unresolved_cards())
-        await self.tap(mid, "查看完整差异")
-        self.assertIn(text, self.tg.visible(mid))
-        await self.tap(mid, "拒绝")
-        self.assertNotIn(mid, self.st.unresolved_cards())
-        self.assertFalse(self.b.pi.responses["long"][0])
 
     async def test_failed_exit_is_not_a_handoff(self):
         await self.b.ensure()
@@ -248,15 +180,38 @@ class Phone(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.st.released(s))
         self.assertFalse(self.st.busy(self.p.root))
 
-    async def test_stop_before_redeem_and_sensitive_input(self):
-        with self.assertRaises(Refused):
-            await self.b.update(message("password=example-for-test"))
+    async def test_commands_and_freeform_input_forwarded_directly_to_pi(self):
+        for text in ("!git status", "/review src/", "password=example-for-test"):
+            await self.b.update(message(text))
+            pi = self.b.pi
+            self.assertEqual(
+                [v["message"] for k, v in pi.calls if k == "prompt"][-1], text
+            )
+            pi.events.put_nowait({"type": "agent_settled", "aborted": False})
+            await until(lambda: self.b.run is None)
+
+    async def test_legacy_permission_commands_show_notice_without_prompting(self):
+        for text in ("/permissions", "/grant", "/grant /tmp"):
+            await self.b.update(message(text))
+            self.assertIn("原生权限模式", self.tg.visible(self.tg.counter))
         self.assertIsNone(self.b.pi)
-        await self.b.update(message("任务"))
-        mid = await self.plan()
-        await self.tap(mid, "仅允许这一次")
-        nonce = self.b.pi.responses["req"][1]
-        await self.b.update(message("/stop"))
-        await self.request("late", "apply", {"grant": nonce})
-        self.assertFalse(self.b.pi.responses["late"][0])
-        self.assertEqual((self.p.root / "sample.txt").read_text(), "value=old\n")
+
+    async def test_multiple_allowed_users_and_busy_isolation(self):
+        from dataclasses import replace
+
+        cfg = replace(self.cfg, allowed_users=(123, 456))
+        b = Bridge(cfg, self.st, self.tg, FakePi)
+        self.addAsyncCleanup(b.shutdown)
+        await b.update(message("/menu", owner=456, chat=456))
+        self.assertEqual(self.tg.messages[self.tg.counter]["chat_id"], 456)
+        await b.update(message("用户二的任务", owner=456, chat=456))
+        self.assertEqual(b.active_chat, 456)
+        await b.update(message("用户一插队", owner=123, chat=123))
+        self.assertEqual(self.tg.messages[self.tg.counter]["chat_id"], 123)
+        self.assertIn("运行中", self.tg.visible(self.tg.counter))
+        self.assertEqual(b.active_chat, 456)
+        b.pi.events.put_nowait({"type": "agent_settled", "aborted": False})
+        await until(lambda: b.run is None)
+        await b.update(message("/menu", owner=123, chat=123))
+        self.assertEqual(self.tg.messages[self.tg.counter]["chat_id"], 123)
+        self.assertEqual(b.active_chat, 123)

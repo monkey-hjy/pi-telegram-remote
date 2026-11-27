@@ -6,10 +6,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# 按需要修改运行账号（例如专用账号 piagent，或管理员自行评估后设为 root）。
 User=piagent
 Group=piagent
 WorkingDirectory=/opt/pi-telegram-remote
-EnvironmentFile=/etc/pi-telegram-remote/bot.env
+# 将 bot_token 与 allowed_user_ids 直接写入 /etc/pi-telegram-remote/config.toml（建议 chmod 600）即可直接读取；
+# 如仍偏好用环境变量存放 Token，可取消下面注释：
+# EnvironmentFile=/etc/pi-telegram-remote/bot.env
 Environment=HOME=/home/piagent
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 -m pi_remote --config /etc/pi-telegram-remote/config.toml run
@@ -18,17 +21,10 @@ RestartSec=10
 KillMode=control-group
 TimeoutStopSec=40
 UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
 StateDirectory=pi-telegram-remote
 StateDirectoryMode=0700
-# Match config.toml: state_dir = "/var/lib/pi-telegram-remote". Pre-create the sessions directory.
-ReadWritePaths=/home/piagent/.pi/agent/sessions
-# List the existing workspace and data directories the service account should be able to write.
-# The Telegram owner grants access within this OS limit.
-# ReadWritePaths=/srv/workspaces/demo /data/log
+# 如需放开完整宿主机读写权限（与终端直接运行 Pi 一致），请勿启用 ProtectSystem=strict；
+# 若希望在 OS 层限制写范围，可按需开启 ProtectSystem=strict 并配置 ReadWritePaths=。
 
 [Install]
 WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-"""Real Pi JSONL, real extension, synthetic loopback model and fake Telegram. No accounts."""
+"""使用真实 Pi RPC、轻量桥接扩展、本地模拟模型与模拟 Telegram 的端到端集成测试。"""
 
 import asyncio
 import json
@@ -34,17 +34,14 @@ class FixtureModel(BaseHTTPRequestHandler):
             prompt = str(last.get("content"))
             if "先修复配置" in prompt:
                 tool = (
-                    "project_replace",
-                    {"path": "sample.txt", "old": "old", "new": "new"},
+                    "write",
+                    {"path": "sample.txt", "content": "value=new\n"},
                 )
-            elif "移动日志文件" in prompt:
+            elif "执行命令整理日志" in prompt:
                 tool = (
-                    "project_fs",
+                    "bash",
                     {
-                        "action": "move",
-                        "path": str(self.server.source),
-                        "destination": str(self.server.destination),
-                        "reason": "按要求整理日志",
+                        "command": f'mv "{self.server.source}" "{self.server.destination}" && echo moved_ok'
                     },
                 )
         if tool:
@@ -96,7 +93,7 @@ class FixtureModel(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(shutil.which("pi"), "安装有 RPC 支持的 Pi 时运行真实协议测试")
 class RealPi(unittest.IsolatedAsyncioTestCase):
-    async def test_phone_approval_and_resume_same_native_session(self):
+    async def test_native_tools_direct_execution_and_resume_same_session(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             cfg, p = config(home, True)
@@ -193,40 +190,24 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                         (await bot.pi.ask("get_available_thinking_levels"))["levels"],
                         ["off"],
                     )
+                    # 原生 write 工具免审批直接修改工作区文件
                     await bot.update(message("先修复配置"))
-                    await until(lambda: bool(bot.pending) or bot.run is None, 12)
-                    self.assertTrue(
-                        bot.pending,
-                        (
-                            tg.messages,
-                            [
-                                (r.get("model"), len(r.get("tools", [])))
-                                for r in server.requests
-                            ],
-                        ),
-                    )
-                    mid = next(iter(bot.pending.values())).card
-                    self.assertEqual((p.root / "sample.txt").read_text(), "value=old\n")
-                    await bot.update(click(tg.button(mid, "仅允许这一次"), mid))
                     await until(
                         lambda: bot.run is None and not db.process_cleanup(bot.scope),
                         12,
                     )
                     self.assertEqual((p.root / "sample.txt").read_text(), "value=new\n")
-                    self.assertEqual(
-                        (home / "repo" / "sample.txt").read_text(), "value=old\n"
-                    )
                     self.assertEqual(len(server.requests), 3)
-                    self.assertEqual(
-                        {t["function"]["name"] for t in server.requests[1]["tools"]},
-                        {
-                            "project_fs",
-                            "project_list",
-                            "project_read",
-                            "project_replace",
-                        },
+                    tool_names = {
+                        t["function"]["name"] for t in server.requests[1]["tools"]
+                    }
+                    self.assertTrue(
+                        {"read", "bash", "edit", "write"}.issubset(tool_names),
+                        tool_names,
                     )
                     self.assertIn("'type': 'table'", str(tg.messages))
+
+                    # 释放并再次接手同一原会话，确认上下文完整延续
                     original = bot.file
                     sid = bot.sid
                     await bot.update(message("/release"))
@@ -251,27 +232,21 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("继续上次的工作", request)
                     self.assertEqual(bot.file, original)
                     self.assertEqual(len(list(p.sessions.glob("*.jsonl"))), 1)
+
+                    # 原生 bash 工具无需 /grant 或审批，直接操作项目外文件并执行终端命令
                     data = home / "data"
                     data.mkdir()
                     server.source = data / "entry.log"
                     server.destination = data / "archive.log"
                     server.source.write_text("verified")
-                    await bot.update(message("/grant " + str(data)))
-                    mid = tg.counter
-                    await bot.update(click(tg.button(mid, "完整文件管理"), mid))
-                    await bot.update(click(tg.button(mid, "确认永久授权"), mid))
-                    await bot.update(message("移动日志文件"))
+                    await bot.update(message("执行命令整理日志"))
                     await until(
-                        lambda: (
-                            (bot.run is None and not db.process_cleanup(bot.scope))
-                            or bool(bot.pending)
-                        ),
+                        lambda: bot.run is None and not db.process_cleanup(bot.scope),
                         12,
                     )
-                    self.assertFalse(bot.pending)
                     self.assertFalse(server.source.exists())
                     self.assertEqual(server.destination.read_text(), "verified")
-                    self.assertIn("已移动到", str(server.requests[-1]["messages"][-1]))
+                    self.assertIn("moved_ok", str(server.requests[-1]["messages"][-1]))
             finally:
                 await bot.shutdown()
                 db.db.close()

@@ -1,5 +1,10 @@
-# Telegram 个人数字 ID，不是用户名；Bot Token 仅从 TELEGRAM_BOT_TOKEN 环境变量读取。
-owner_id = 0  # 必填：复制为 config.toml 后，替换成你本人的 Telegram 数字 ID。
+# Telegram Bot 配置（建议执行 chmod 600 config.toml，且 config.toml 已在 .gitignore 中忽略）
+# Bot Token：从 @BotFather 获取。留空时会回退读取 TELEGRAM_BOT_TOKEN 环境变量。
+bot_token = ""
+# 白名单用户 ID：允许私聊控制 Bot 的 Telegram 数字用户 ID（可填一个或多个，不是 Bot 的 ID）。
+# 也兼容旧版单人写法 owner_id = 123456789，以及 [telegram] 分组写法。
+allowed_user_ids = [123456789]
+
 pi_bin = "pi"
 state_dir = "~/.local/state/pi-telegram-remote"
 # 可选：和 SSH 上的 Pi 使用相同的 agent_dir，勿填项目路径。
@@ -8,13 +13,13 @@ agent_dir = "~/.pi/agent"
 live_preview = false
 # 任务过程及完成报告默认使用原生 Rich Messages；不需启用 Widget。
 
-# 可选：不论谁批准都不允许 Bot 访问的额外目录（例如生产部署目录）。
-[permissions]
-protected_paths = []
+# 可选：按 Takopi 风格透传额外参数给 Pi CLI（例如限制工具、启用 --approve 等）。
+# 不配置时默认开放当前 Pi 环境的全部原生工具、扩展、MCP 与 Skills。
+# [pi]
+# extra_args = []
 
 [[projects]]
 name = "demo"
 path = "/srv/workspaces/demo"
-mode = "workspace" # 指定专用工作区，普通文件免审批；也可显式选 read-only 或 reviewed-worktree。
 # 如果桌面 Pi 显式设置了 --session-dir，在此填写该项目实际的会话目录。
 # session_dir = "/home/pi-user/.local/share/pi-demo-sessions"

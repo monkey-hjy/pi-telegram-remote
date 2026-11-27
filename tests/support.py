@@ -1,6 +1,5 @@
 import asyncio
 import json
-import subprocess
 import uuid
 
 from pi_remote.config import Config, Project
@@ -9,38 +8,10 @@ from pi_remote.telegram import Telegram
 
 def config(base, write=False):
     root = base / "demo"
+    root.mkdir(exist_ok=True)
     if write:
-        repo = base / "repo"
-        repo.mkdir()
-
-        def git(*args):
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "-C",
-                    str(repo),
-                    *args,
-                ],
-                check=True,
-                capture_output=True,
-            )
-
-        git("init", "-q")
-        (repo / "sample.txt").write_text("value=old\n")
-        git("add", "sample.txt")
-        git("commit", "-qm", "fixture")
-        git("worktree", "add", "--detach", "-q", str(root), "HEAD")
-    else:
-        root.mkdir()
-    p = Project("demo", root, base / "sessions", write)
+        (root / "sample.txt").write_text("value=old\n")
+    p = Project("demo", root, base / "sessions")
     return Config(123, "pi", base / "state", base / "agent", {"demo": p}), p
 
 

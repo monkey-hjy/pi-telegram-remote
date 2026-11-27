@@ -8,10 +8,9 @@ import subprocess
 import sys
 import uuid
 
-from . import file_access
 from .bridge import Bridge
 from .config import Refused, load
-from .rpc import FLAGS
+from .rpc import REQUIRED_FLAGS
 from .sessions import Catalog
 from .state import State
 from .telegram import Telegram, TelegramError
@@ -30,90 +29,62 @@ def doctor(cfg):
         ).stdout
 
     helptext = info("--help")
-    missing = [
-        k for k in FLAGS + ["--session-id", "--session-dir"] if k not in helptext
-    ]
+    missing = [k for k in REQUIRED_FLAGS if k not in helptext]
     if missing:
         raise Refused("Pi 缺少所需选项：" + ", ".join(missing))
     print(
         "Pi "
         + info("--version").strip()
-        + " · 必需启动选项齐备（实际启动还会做工具握手）"
+        + " · 必需 RPC 选项齐备（直接开放 Pi 原生工具与扩展）"
     )
     print(
         "项目："
-        + ", ".join(
-            f"{p.name}（"
-            + (
-                "受信工作区"
-                if p.trusted
-                else "修改需审批"
-                if p.writable
-                else "项目内只读"
-            )
-            + "）"
-            for p in cfg.projects.values()
-        )
+        + ", ".join(f"{p.name}（直接执行）" for p in cfg.projects.values())
     )
-    print(
-        "Telegram token："
-        + (
-            "已设置，未联网验证"
-            if os.getenv("TELEGRAM_BOT_TOKEN")
-            else "未设置（离线检查无需 token）"
-        )
+    print("白名单用户 ID：" + ", ".join(str(uid) for uid in cfg.allowlist))
+    if cfg.pi_extra_args:
+        print("Pi 附加参数：" + " ".join(cfg.pi_extra_args))
+    token_state = (
+        "已在配置文件设置，未联网验证"
+        if cfg.bot_token
+        else "已通过环境变量设置，未联网验证"
+        if os.getenv("TELEGRAM_BOT_TOKEN")
+        else "未设置（离线检查无需 token）"
     )
+    print("Telegram token：" + token_state)
 
 
 def configured_telegram(cfg):
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    token = cfg.bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
-        raise Refused("请在本机配置 TELEGRAM_BOT_TOKEN，不要把 token 发到聊天里。")
+        raise Refused(
+            "请在配置文件中设置 bot_token，或配置 TELEGRAM_BOT_TOKEN 环境变量。"
+        )
     return Telegram(token, cfg.owner)
 
 
 async def check_rich(cfg):
     tg = configured_telegram(cfg)
     me = await tg.call("getMe")
-    if me["id"] == cfg.owner:
-        raise Refused("请先配置本人的 Telegram 数字 ID，不是 Bot ID。")
+    if me["id"] in cfg.allowlist:
+        raise Refused("白名单不能填 Bot 自己的 ID，请填允许私聊的个人 Telegram 数字 ID。")
     result = await tg.richcheck()
     print(result.note)
     return 0 if result.passed else 1
 
 
-def require_root_consent(*, confirmed: bool) -> None:
+def warn_if_root() -> None:
     if os.geteuid() != 0:
         return
     print(
-        "警告：桥接服务和它启动的 Pi 将以 root 权限运行。请确认程序、配置和工作目录均可信；推荐使用专用低权限账号。",
+        "提示：桥接服务与 Pi 将以 root 权限直接运行，Pi 可直接执行当前账号允许的全部命令与文件操作。",
         file=sys.stderr,
     )
-    if confirmed:
-        print("已通过 --confirm-root 确认本次 root 启动。", file=sys.stderr)
-        return
-    if not (sys.stdin.isatty() and sys.stderr.isatty()):
-        raise Refused(
-            "无法在终端确认 root 启动。若已核实安全，请显式使用 run --confirm-root。"
-        )
-    phrase = "ALLOW ROOT"
-    print(
-        f"确认承担风险请输入 {phrase} 并回车，直接回车取消：",
-        end="",
-        file=sys.stderr,
-        flush=True,
-    )
-    try:
-        answer = sys.stdin.readline()
-    except (KeyboardInterrupt, EOFError):
-        raise Refused("已取消 root 启动。") from None
-    if answer.rstrip("\r\n") != phrase:
-        raise Refused("未确认，桥接服务未启动。")
 
 
 def run_bridge(config_path, *, confirmed_root=False):
-    # Confirm before the event loop, config loading, state creation or network access.
-    require_root_consent(confirmed=confirmed_root)
+    del confirmed_root  # 保留参数兼容旧启动命令
+    warn_if_root()
     cfg = load(config_path)
     tg = configured_telegram(cfg)
     st = State(cfg.state)
@@ -134,7 +105,7 @@ async def _poll(cfg, st, tg):
 
 
 def desktop(cfg, st, p, sid=None):
-    # This is a local, human-operated Pi terminal, not a Telegram execution endpoint.
+    # 本机人工操作的原生 Pi 终端，用于与手机端协调会话互斥与交接。
     catalog = Catalog()
     with st.lease(p.root) as lease:
         if sid:
@@ -148,7 +119,7 @@ def desktop(cfg, st, p, sid=None):
         env.pop("TELEGRAM_BOT_TOKEN", None)
         print("会话 ID：" + sid, flush=True)
         ret = subprocess.run(
-            [cfg.pi, "--session-dir", str(p.sessions), *args],
+            [cfg.pi, "--session-dir", str(p.sessions), *cfg.pi_extra_args, *args],
             cwd=p.root,
             env=env,
             pass_fds=(lease.fd,),
@@ -165,17 +136,21 @@ def desktop(cfg, st, p, sid=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Pi × Telegram 单用户遥控器")
-    parser.add_argument("--config", default="config.toml")
+    parser = argparse.ArgumentParser(description="Pi × Telegram 遥控器")
+    parser.add_argument(
+        "--config",
+        default=os.getenv("PI_REMOTE_CONFIG", "config.toml"),
+        help="配置文件路径（默认读取 PI_REMOTE_CONFIG 或当前目录的 config.toml）",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser(
-        "richcheck", help="向本人私聊发送并验证原生消息示例，不轮询、不调用 Pi"
+        "richcheck", help="向首个白名单私聊发送并验证原生消息示例，不轮询、不调用 Pi"
     )
     run = sub.add_parser("run", help="启动 Telegram 长轮询", allow_abbrev=False)
     run.add_argument(
         "--confirm-root",
         action="store_true",
-        help="明确接受本次以 root 运行的风险（适用于无交互终端的服务；不提权）",
+        help="兼容旧版启动参数（当前 root 账号已默认可直接启动）",
     )
     sub.add_parser("doctor", help="离线检查环境，不调用模型")
     ls = sub.add_parser("sessions", help="本地查找历史及完整 ID")
@@ -184,9 +159,6 @@ def main(argv=None):
     hand.add_argument("project")
     hand.add_argument("session_id")
     hand.add_argument("--confirm-closed", action="store_true", required=True)
-    sub.add_parser("trash-list", help="本机列出回收记录")
-    recover = sub.add_parser("restore", help="本机还原回收对象，不覆盖原路径上的新文件")
-    recover.add_argument("receipt_id")
     term = sub.add_parser("desktop", help="用互斥锁启动桌面 Pi，正常退出后自动交接")
     term.add_argument("project")
     term.add_argument("session_id", nargs="?")
@@ -206,12 +178,7 @@ def main(argv=None):
         st = State(cfg.state)
         catalog = Catalog()
         try:
-            if args.cmd == "trash-list":
-                for key, status, path in st.trash_items():
-                    print(f"{key}\t{status}\t{path}")
-            elif args.cmd == "restore":
-                print("已还原：" + str(file_access.restore(st, args.receipt_id)))
-            elif args.cmd == "sessions":
+            if args.cmd == "sessions":
                 for s in catalog.list(cfg.projects.values(), args.query):
                     print(f"{s.project.name}\t{s.sid}\t{s.title}")
             else:
