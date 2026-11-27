@@ -72,10 +72,48 @@ async def check_rich(cfg):
     return 0 if result.passed else 1
 
 
-async def serve(cfg, st):
+def require_root_consent(*, confirmed: bool) -> None:
+    if os.geteuid() != 0:
+        return
+    print(
+        "警告：桥接服务和它启动的 Pi 将以 root 权限运行。请确认程序、配置和工作目录均可信；推荐使用专用低权限账号。",
+        file=sys.stderr,
+    )
+    if confirmed:
+        print("已通过 --confirm-root 确认本次 root 启动。", file=sys.stderr)
+        return
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise Refused(
+            "无法在终端确认 root 启动。若已核实安全，请显式使用 run --confirm-root。"
+        )
+    phrase = "ALLOW ROOT"
+    print(
+        f"确认承担风险请输入 {phrase} 并回车，直接回车取消：",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        answer = sys.stdin.readline()
+    except (KeyboardInterrupt, EOFError):
+        raise Refused("已取消 root 启动。") from None
+    if answer.rstrip("\r\n") != phrase:
+        raise Refused("未确认，桥接服务未启动。")
+
+
+def run_bridge(config_path, *, confirmed_root=False):
+    # Confirm before the event loop, config loading, state creation or network access.
+    require_root_consent(confirmed=confirmed_root)
+    cfg = load(config_path)
     tg = configured_telegram(cfg)
-    if os.geteuid() == 0:
-        raise Refused("请用专用非 root 账号运行桥接服务。")
+    st = State(cfg.state)
+    try:
+        asyncio.run(_poll(cfg, st, tg))
+    finally:
+        st.db.close()
+
+
+async def _poll(cfg, st, tg):
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, task.cancel)
@@ -123,7 +161,12 @@ def main(argv=None):
     sub.add_parser(
         "richcheck", help="向本人私聊发送并验证原生消息示例，不轮询、不调用 Pi"
     )
-    sub.add_parser("run", help="启动 Telegram 长轮询")
+    run = sub.add_parser("run", help="启动 Telegram 长轮询", allow_abbrev=False)
+    run.add_argument(
+        "--confirm-root",
+        action="store_true",
+        help="明确接受本次以 root 运行的风险（适用于无交互终端的服务；不提权）",
+    )
     sub.add_parser("doctor", help="离线检查环境，不调用模型")
     ls = sub.add_parser("sessions", help="本地查找历史及完整 ID")
     ls.add_argument("query", nargs="?", default="")
@@ -138,6 +181,9 @@ def main(argv=None):
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
+        if args.cmd == "run":
+            run_bridge(args.config, confirmed_root=args.confirm_root)
+            return 0
         cfg = load(args.config)
         if args.cmd == "doctor":
             doctor(cfg)
@@ -147,9 +193,7 @@ def main(argv=None):
         st = State(cfg.state)
         catalog = Catalog()
         try:
-            if args.cmd == "run":
-                asyncio.run(serve(cfg, st))
-            elif args.cmd == "sessions":
+            if args.cmd == "sessions":
                 for s in catalog.list(cfg.projects.values(), args.query):
                     print(f"{s.project.name}\t{s.sid}\t{s.title}")
             else:

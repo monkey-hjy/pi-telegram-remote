@@ -24,7 +24,19 @@ export TELEGRAM_BOT_TOKEN
 python3 -m pi_remote run
 ```
 
-以非 root 账号运行。在手机打开 Bot，发 `/start` → **模型** → 点一个可用模型，再发一句「列出项目根目录有哪些文件」。控制台会显示 Pi 确认后的模型；列表为空时请先用服务所用账号完成 Pi 的提供方配置。已有 webhook 时程序退出，不会替你清掉它。`--config <文件>` 放在子命令前面；不指定时读取当前目录下的 `config.toml`。
+推荐使用专用非 root 账号。在手机打开 Bot，发 `/start` → **模型** → 点一个可用模型，再发一句「列出项目根目录有哪些文件」。控制台会显示 Pi 确认后的模型；列表为空时请先用服务所用账号完成 Pi 的提供方配置。已有 webhook 时程序退出，不会替你清掉它。`--config <文件>` 放在子命令前面；不指定时读取当前目录下的 `config.toml`。
+
+### 已经是 root 时如何启动
+
+在服务器终端正常执行 `python3 -m pi_remote run`。若当前有效用户是 root，程序会先说明风险；输入 **`ALLOW ROOT`** 后才继续。回车、输错或取消都不会启动。普通用户不需要确认。
+
+systemd 等无交互终端默认拒绝 root 启动。管理员确认安全后，可以在 `run` 后加上 `--confirm-root`，例如：
+
+```bash
+python3 -m pi_remote --config /etc/pi-telegram-remote/config.toml run --confirm-root
+```
+
+这个参数只确认当前启动，不会提权，也不能在 Telegram 中设置。若把它写入 systemd 的 `ExecStart`，它会对该单元之后的每次启动生效；随仓库提供的服务模板仍默认用 `piagent`。以 root 运行时，确保其他用户不能改写服务程序、Pi 可执行文件和配置，并使用 root 自己的私有状态目录（`0700`）。项目白名单、只读模式和逐次写入审批保持不变，但它们不替代操作系统的权限隔离。
 
 ## 手机接手电脑上的任务
 
