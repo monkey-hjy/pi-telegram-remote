@@ -1,0 +1,280 @@
+"""Render untrusted model output into a small allowlist of Telegram 10.5 blocks."""
+
+import re
+
+from .text import clean
+
+
+def split_units(s, n):
+    chunk = []
+    units = 0
+    for c in s:
+        cost = 1 + (ord(c) > 0xFFFF)
+        if units + cost > n:
+            yield "".join(chunk)
+            chunk = []
+            units = 0
+        chunk.append(c)
+        units += cost
+    if chunk:
+        yield "".join(chunk)
+
+
+def inline(s):
+    out = []
+    start = 0
+    for m in re.finditer(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", s):
+        if m.start() > start:
+            out.append(s[start : m.start()])
+        out.append({"type": "bold" if m[1] else "code", "text": m[1] or m[2]})
+        start = m.end()
+    if start < len(s):
+        out.append(s[start:])
+    return out if len(out) > 1 else out[0] if out else ""
+
+
+def cells(line):
+    row = []
+    cell = []
+    quoted = False
+    escaped = False
+    for c in line.strip().strip("|"):
+        if escaped:
+            if c != "|":
+                cell.append("\\")
+            cell.append(c)
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == "`":
+            quoted = not quoted
+            cell.append(c)
+        elif c == "|" and not quoted:
+            row.append("".join(cell).strip())
+            cell = []
+        else:
+            cell.append(c)
+    if escaped:
+        cell.append("\\")
+    return row + ["".join(cell).strip()]
+
+
+def rich_blocks(text):
+    lines = clean(text).split("\n")
+    i = 0
+    paragraph = []
+
+    def flush():
+        out = [
+            {"type": "paragraph", "text": inline(x)}
+            for x in split_units("\n".join(paragraph), 7000)
+        ]
+        paragraph.clear()
+        return out
+
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+        i += 1
+        fence = re.fullmatch(r"(`{3,}|~{3,})([\w+.#-]{0,32})", s)
+        if fence:
+            yield from flush()
+            data = []
+            while i < len(lines) and not re.fullmatch(
+                re.escape(fence[1][0]) + "{" + str(len(fence[1])) + ",}",
+                lines[i].strip(),
+            ):
+                data.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            for j, part in enumerate(split_units("\n".join(data), 7000)):
+                pre = {"type": "pre", "text": part}
+                if fence[2]:
+                    pre["language"] = fence[2]
+                if len(data) > 12 or (fence[2] in ("log", "text") and len(part) > 1000):
+                    yield {
+                        "type": "details",
+                        "summary": f"展开代码或日志 · 第 {j + 1} 段",
+                        "blocks": [pre],
+                    }
+                else:
+                    yield pre
+        elif (
+            "|" in line
+            and i < len(lines)
+            and "|" in lines[i]
+            and all(re.fullmatch(":?-{3,}:?", x) for x in cells(lines[i]))
+        ):
+            yield from flush()
+            head = cells(line)
+            i += 1
+            rows = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(cells(lines[i]))
+                i += 1
+            if len(head) > 20 or any(
+                len(row) != len(head) or sum(len(x.encode()) for x in row) > 9000
+                for row in [head, *rows]
+            ):
+                for row in [head, *rows]:
+                    for part in split_units(" · ".join(row), 7000):
+                        yield {"type": "paragraph", "text": part}
+            else:
+
+                def row(x, header):
+                    return [
+                        dict(
+                            text=inline(v),
+                            align="left",
+                            valign="top",
+                            **({"is_header": True} if header else {}),
+                        )
+                        for v in x
+                    ]
+
+                group = [row(head, True)]
+                size = sum(len(x.encode()) for x in head)
+                for vals in rows:
+                    cost = sum(len(x.encode()) for x in vals)
+                    if len(group) >= 36 or (len(group) > 1 and size + cost > 17000):
+                        yield {
+                            "type": "table",
+                            "cells": group,
+                            "is_bordered": True,
+                            "is_compact": True,
+                        }
+                        group = [row(head, True)]
+                        size = sum(len(x.encode()) for x in head)
+                    group.append(row(vals, False))
+                    size += cost
+                yield {
+                    "type": "table",
+                    "cells": group,
+                    "is_bordered": True,
+                    "is_compact": True,
+                }
+        elif m := re.match(r"^(#{1,6})\s+(.+)$", line):
+            yield from flush()
+            for part in split_units(m[2], 7000):
+                yield {"type": "heading", "size": len(m[1]), "text": inline(part)}
+        elif not s:
+            yield from flush()
+        else:
+            paragraph.append(line)
+    yield from flush()
+
+
+def flat(x):
+    if isinstance(x, str):
+        return x
+    if isinstance(x, list):
+        return "".join(map(flat, x))
+    return flat(x.get("text", ""))
+
+
+def plain(block):
+    if block["type"] == "divider":
+        return "─"
+    if block["type"] == "table":
+        rows = [[flat(cell["text"]) for cell in row] for row in block["cells"]]
+        head = rows[0]
+        return "\n".join(
+            "；".join(f"{k}：{v}" for k, v in zip(head, row)) for row in rows[1:]
+        ) or " · ".join(head)
+    if block["type"] == "details":
+        return (
+            flat(block["summary"]) + "\n" + "\n".join(plain(b) for b in block["blocks"])
+        )
+    return flat(block["text"])
+
+
+def footprint(block):
+    """Count rows, nested blocks and all visible text, including disclosure summaries."""
+    kind = block["type"]
+    if kind == "table":
+        return sum(
+            len(flat(c["text"]).encode()) for row in block["cells"] for c in row
+        ), 1 + len(block["cells"])
+    if kind == "details":
+        children = [footprint(b) for b in block["blocks"]]
+        return len(flat(block["summary"]).encode()) + sum(
+            t for t, _ in children
+        ), 1 + sum(c for _, c in children)
+    return len(flat(block.get("text", "")).encode()), 1
+
+
+def batches(blocks):
+    batch = []
+    size = cost = 0
+    for b in blocks:
+        n, c = footprint(b)
+        if batch and (size + n > 24000 or cost + c > 350):
+            yield batch
+            batch = []
+            size = cost = 0
+        batch.append(b)
+        size += n
+        cost += c
+    if batch:
+        yield batch
+
+
+def payload(blocks, *, draft=False):
+    """Validate the small InputRichMessage subset we actually emit (Bot API 10.5)."""
+
+    def check(ok):
+        if not ok:
+            raise ValueError("不符合 Telegram InputRichMessage 的结构或容量限制。")
+
+    def text(value, depth):
+        check(depth <= 16)
+        if isinstance(value, str):
+            return
+        if isinstance(value, list):
+            for part in value:
+                text(part, depth + 1)
+            return
+        check(
+            isinstance(value, dict)
+            and value.get("type") in ("bold", "code")
+            and "text" in value
+        )
+        text(value["text"], depth + 1)
+
+    def block(b, depth):
+        check(depth <= 16 and isinstance(b, dict))
+        k = b.get("type")
+        if k == "details":
+            text(b.get("summary"), depth + 1)
+            check(isinstance(b.get("blocks"), list) and b["blocks"])
+            for child in b["blocks"]:
+                block(child, depth + 1)
+        elif k == "table":
+            rows = b.get("cells")
+            check(isinstance(rows, list) and bool(rows))
+            for row in rows:
+                check(isinstance(row, list) and 1 <= len(row) <= 20)
+                for cell in row:
+                    check(
+                        isinstance(cell, dict)
+                        and cell.get("align") in ("left", "center", "right")
+                        and cell.get("valign") in ("top", "middle", "bottom")
+                    )
+                    text(cell.get("text"), depth + 1)
+        elif k == "divider":
+            return
+        else:
+            check(k in ("paragraph", "heading", "pre") or (draft and k == "thinking"))
+            if k == "heading":
+                check(type(b.get("size")) is int and 1 <= b["size"] <= 6)
+            if "language" in b:
+                check(k == "pre" and isinstance(b["language"], str))
+            text(b.get("text"), depth + 1)
+
+    check(isinstance(blocks, list) and 0 < len(blocks) <= 500)
+    for b in blocks:
+        block(b, 1)
+    costs = [footprint(b) for b in blocks]
+    check(sum(t for t, _ in costs) <= 32768 and sum(c for _, c in costs) <= 500)
+    return {"blocks": blocks, "skip_entity_detection": True}

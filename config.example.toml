@@ -1,0 +1,16 @@
+# Telegram 个人数字 ID，不是用户名；Bot Token 仅从 TELEGRAM_BOT_TOKEN 环境变量读取。
+owner_id = 0  # 必填：复制为 config.toml 后，替换成你本人的 Telegram 数字 ID。
+pi_bin = "pi"
+state_dir = "~/.local/state/pi-telegram-remote"
+# 可选：和 SSH 上的 Pi 使用相同的 agent_dir，勿填项目路径。
+agent_dir = "~/.pi/agent"
+# 发送临时富消息草稿；关闭不影响最终结果或状态卡。
+live_preview = false
+# 任务过程及完成报告默认使用原生 Rich Messages；不需启用 Widget。
+
+[[projects]]
+name = "demo"
+path = "/srv/workspaces/demo"
+mode = "read-only" # 默认只读。只有独立 Git linked worktree 可以使用 "reviewed-worktree"。
+# 如果桌面 Pi 显式设置了 --session-dir，在此填写该项目实际的会话目录。
+# session_dir = "/home/pi-user/.local/share/pi-demo-sessions"

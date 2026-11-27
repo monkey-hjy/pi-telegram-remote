@@ -1,0 +1,7 @@
+<style>
+body{padding:12px 14px 20px;color:var(--tg-theme-text-color);font:14px sans-serif}small{font-size:11px;letter-spacing:1px;color:var(--tg-theme-hint-color)}#status{white-space:pre-wrap;line-height:1.48;margin:7px 0;overflow-wrap:anywhere}#track{height:5px;border-radius:4px;background:var(--tg-theme-secondary-bg-color);overflow:hidden}#bar{height:100%;background:var(--tg-theme-button-color)}
+</style>
+<small>PI  /  运行记录</small><div id="status">正在获取任务状态</div><div id="track" style="display:none"><div id="bar"></div></div>
+<script>
+(function(){var w=window.TelegramWidget;if(!w)return;function render(){var d;try{d=JSON.parse(w.chatData||'{}')}catch(e){return}document.getElementById('status').textContent=String(d.text||'');var p=d.progress;var valid=Array.isArray(p)&&p[1]>0&&p[0]>=0&&p[0]<=p[1];document.getElementById('track').style.display=valid?'block':'none';if(valid)document.getElementById('bar').style.width=(100*p[0]/p[1])+'%'}render();w.onEvent('chatDataChanged',render)})();
+</script>

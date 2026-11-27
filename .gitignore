@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Pi Telegram Remote: 本机配置、凭据、会话与运行状态不得提交。
+*.py[cod]
+.venv/
+.env*
+config.toml
+.state/
+.DS_Store
+*.env
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.jsonl

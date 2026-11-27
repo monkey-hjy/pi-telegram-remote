@@ -1,0 +1,33 @@
+# System service template. Substitute account, Python/Pi paths, and OS access rules before use.
+[Unit]
+Description=Single-owner Telegram bridge for Pi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=piagent
+Group=piagent
+WorkingDirectory=/opt/pi-telegram-remote
+EnvironmentFile=/etc/pi-telegram-remote/bot.env
+Environment=HOME=/home/piagent
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -m pi_remote --config /etc/pi-telegram-remote/config.toml run
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+StateDirectory=pi-telegram-remote
+StateDirectoryMode=0700
+# Match config.toml: state_dir = "/var/lib/pi-telegram-remote". Pre-create the sessions directory.
+ReadWritePaths=/home/piagent/.pi/agent/sessions
+# Enable ONLY for the reviewed linked worktree explicitly listed in config.toml:
+# ReadWritePaths=/srv/workspaces/demo-review
+
+[Install]
+WantedBy=multi-user.target

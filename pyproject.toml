@@ -1,0 +1,19 @@
+[project]
+name = "pi-telegram-remote"
+version = "0.1.0"
+description = "Single-owner Telegram control for Pi Coding Agent"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+pi-telegram = "pi_remote.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["pi_remote"]
+
+[tool.setuptools.package-data]
+pi_remote = ["*.ts", "*.html"]

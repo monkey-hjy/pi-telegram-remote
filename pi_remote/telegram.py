@@ -1,0 +1,294 @@
+import asyncio
+import json
+import logging
+import re
+import urllib.error
+import urllib.request
+from http.client import HTTPException
+from typing import NamedTuple
+
+from .presentation import panel_blocks, probe_blocks
+from .rich import batches, flat, payload, plain, rich_blocks, split_units
+from .text import brief, clean
+
+log = logging.getLogger(__name__)
+
+
+def widget_data(text, progress=None):
+    # Telegram constrains serialized state in UTF-8 bytes, including JSON escapes.
+    while True:
+        raw = json.dumps(
+            {"text": text, "progress": progress},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(raw.encode()) <= 1024:
+            return raw
+        text = text[: len(text) * 3 // 4]
+
+
+class ProbeResult(NamedTuple):
+    passed: bool
+    note: str
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, code, description="", retry=0):
+        self.code = code
+        self.retry = retry
+        super().__init__(f"Telegram {code}：" + brief(description, 180))
+
+
+class Telegram:
+    def __init__(self, token, owner):
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
+            raise ValueError("无效的 TELEGRAM_BOT_TOKEN 格式。")
+        self.url = "https://api.telegram.org/bot" + token + "/"
+        self.owner = owner
+        self.widgets = set()
+        self.bot_id = int(token.split(":", 1)[0])
+        self.simple = False
+        self._warned_receipt = False
+
+    def _post(self, method, payload):
+        request = urllib.request.Request(
+            self.url + method,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=40 if method == "getUpdates" else 12
+                ) as r:
+                    d = json.load(r)
+            except urllib.error.HTTPError as e:
+                try:
+                    d = json.loads(e.read(16384))
+                except (ValueError, UnicodeError):
+                    raise TelegramError(e.code, "服务拒绝请求") from None
+            if not d.get("ok"):
+                raise TelegramError(
+                    d.get("error_code", 0),
+                    d.get("description", "请求失败"),
+                    d.get("parameters", {}).get("retry_after", 0),
+                )
+            return d["result"]
+        except (OSError, HTTPException, ValueError):
+            # Exceptions from urllib may contain the secret URL. Never propagate them.
+            raise TelegramError(0, "网络错误，发送结果未知") from None
+
+    async def call(self, method, **payload):
+        for attempt in range(2):
+            try:
+                return await asyncio.to_thread(self._post, method, payload)
+            except TelegramError as e:
+                if e.code == 429 and attempt == 0 and 0 < e.retry <= 20:
+                    await asyncio.sleep(e.retry)
+                    continue
+                raise
+
+    async def _text_card(self, text, keyboard=None, mid=None):
+        payload = {
+            "chat_id": self.owner,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": keyboard or []},
+        }
+        if mid:
+            payload["message_id"] = mid
+        else:
+            payload["protect_content"] = True
+        try:
+            r = await self.call("editMessageText" if mid else "sendMessage", **payload)
+        except TelegramError as e:
+            if mid and e.code == 400 and "not modified" in str(e):
+                return mid
+            raise
+        if (
+            not isinstance(r, dict)
+            or type(r.get("message_id")) is not int
+            or (mid is not None and r["message_id"] != mid)
+        ):
+            raise TelegramError(0, "兼容消息投递未确认，不重复发送")
+        return r["message_id"]
+
+    async def native(self, blocks, keyboard=None, mid=None):
+        req = {"chat_id": self.owner, "rich_message": payload(blocks)}
+        if keyboard or mid is not None:
+            req["reply_markup"] = {"inline_keyboard": keyboard or []}
+        if mid is None:
+            req["protect_content"] = True
+        else:
+            req["message_id"] = mid
+        r = await self.call(
+            "sendRichMessage" if mid is None else "editMessageText", **req
+        )
+        if (
+            not isinstance(r, dict)
+            or type(r.get("message_id")) is not int
+            or (mid is not None and r["message_id"] != mid)
+        ):
+            raise TelegramError(0, "消息编号未获确认；不重复发送")
+        rich = r.get("rich_message")
+        if not self._warned_receipt and not (
+            isinstance(rich, dict) and isinstance(rich.get("blocks"), list)
+        ):
+            self._warned_receipt = True
+            log.warning(
+                "Telegram 已接受消息，但没有返回 rich_message.blocks；可用 /richcheck 核实。"
+            )
+        return r
+
+    async def card(self, text, keyboard=None, mid=None, *, blocks=None):
+        text = clean(text)
+        if mid in self.widgets:
+            # Only reached while recovering a card left by the pre-rich build.
+            await self.call(
+                "editMessageCaption",
+                chat_id=self.owner,
+                message_id=mid,
+                caption=text[:500],
+                reply_markup={"inline_keyboard": keyboard or []},
+            )
+            await self.call(
+                "editMessageWidgetData",
+                chat_id=self.owner,
+                message_id=mid,
+                chat_data=widget_data(text),
+            )
+            self.widgets.discard(mid)
+            return mid
+        if not self.simple:
+            try:
+                return (await self.native(blocks or panel_blocks(text), keyboard, mid))[
+                    "message_id"
+                ]
+            except TelegramError as e:
+                if mid is not None and e.code == 400 and "not modified" in str(e):
+                    return mid
+                if e.code not in (400, 404):
+                    raise
+        return await self._text_card(text, keyboard, mid)
+
+    async def send_blocks(self, blocks, *, simple=False):
+        async def fallback(group):
+            for part in split_units("\n\n".join(plain(b) for b in group), 3800):
+                await self._text_card(part)
+
+        async def deliver(group):
+            try:
+                await self.native(group)
+            except TelegramError as e:
+                if e.code not in (400, 404):
+                    raise
+                if e.code == 400 and len(group) > 1:
+                    pivot = len(group) // 2
+                    await deliver(group[:pivot])
+                    await deliver(group[pivot:])
+                    return
+                await fallback(group)
+
+        for batch in batches(blocks):
+            if self.simple or simple:
+                await fallback(batch)
+            else:
+                await deliver(batch)
+
+    async def result(self, text, simple=False):
+        await self.send_blocks(rich_blocks(text), simple=simple)
+
+    async def clear_process(self, mid, mode):
+        """Only a persisted, bot/chat-scoped process card ID is passed here. Never delete a result or approval."""
+        if mode == "delete":
+            try:
+                if (
+                    await self.call("deleteMessage", chat_id=self.owner, message_id=mid)
+                    is True
+                ):
+                    return
+                raise TelegramError(0, "删除未确认")
+            except TelegramError as e:
+                if e.code == 400 and "not found" in str(e):
+                    return
+                # An edit is safe even after an ambiguous delete. No new message is created.
+            notice = "任务已结束，临时过程已收起。"
+        elif mode == "uncertain":
+            notice = (
+                "任务已结束，结果投递未确认。可从控制台查看「最近答复」；不会自动重发。"
+            )
+        else:
+            notice = "本次任务中断，待核实；临时过程已收起，没有自动重做。"
+        try:
+            await self.card(notice, mid=mid)
+        except TelegramError as e:
+            if not (e.code == 400 and "not found" in str(e)):
+                raise
+
+    async def richcheck(self) -> ProbeResult:
+        """A user-triggered live round trip; never poll for updates, call a model, or count fallback text as success."""
+        mid = None
+        deleted = False
+
+        def returned(reply):
+            content = reply.get("rich_message")
+            return content.get("blocks", []) if isinstance(content, dict) else []
+
+        try:
+            first = await self.native(panel_blocks("自检中\n临时过程卡"))
+            mid = first["message_id"]
+            if not returned(first):
+                return ProbeResult(
+                    False, "未通过：发送回执没有原生 rich_message.blocks。"
+                )
+            phase = "模拟进度：正在核对表格。"
+            edited = await self.native(panel_blocks("自检中\n" + phase), mid=mid)
+            edit_blocks = returned(edited)
+            if not any(
+                b.get("type") == "paragraph" and flat(b.get("text", "")) == phase
+                for b in edit_blocks
+            ):
+                return ProbeResult(
+                    False, "未通过：相同消息编号的编辑回执没有预期的原生内容。"
+                )
+            sample = await self.native(probe_blocks("正式结果示例 · 不调用模型"))
+            blocks = returned(sample)
+            try:
+                correct = (
+                    [b["type"] for b in blocks]
+                    == ["heading", "paragraph", "divider", "table", "pre", "details"]
+                    and flat(blocks[3]["cells"][1][1]["text"]) == "通过"
+                    and flat(blocks[4]["text"]) == "ok = 0 < n and a & b"
+                    and blocks[5]["blocks"][0]["type"] == "table"
+                )
+            except (KeyError, IndexError, TypeError, AttributeError):
+                correct = False
+            if not correct:
+                return ProbeResult(
+                    False,
+                    "未通过：结果已经投递，但回执未确认表格、代码和折叠详情；不重复发送。",
+                )
+            deleted = (
+                await self.call("deleteMessage", chat_id=self.owner, message_id=mid)
+                is True
+            )
+            if not deleted:
+                return ProbeResult(
+                    False, "原生发送和编辑已验证，但临时消息删除未获确认。"
+                )
+            return ProbeResult(
+                True,
+                "已验证：Telegram 的发送和编辑回执均为原生 Rich Messages；表格、代码、折叠表格一致，临时过程卡删除成功。请在手机上展开示例确认显示。",
+            )
+        except TelegramError as e:
+            return ProbeResult(
+                False,
+                f"自检未通过或未确认（Telegram {e.code}）。普通文本和无回执投递都不算通过。",
+            )
+        finally:
+            if mid is not None and not deleted:
+                # A diagnostic sample, not a live job. On an incomplete probe scrub it in place.
+                try:
+                    await self.card("本次富消息自检已结束。", mid=mid)
+                except TelegramError:
+                    pass
