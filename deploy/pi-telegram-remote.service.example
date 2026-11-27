@@ -26,8 +26,9 @@ StateDirectory=pi-telegram-remote
 StateDirectoryMode=0700
 # Match config.toml: state_dir = "/var/lib/pi-telegram-remote". Pre-create the sessions directory.
 ReadWritePaths=/home/piagent/.pi/agent/sessions
-# Enable ONLY for the reviewed linked worktree explicitly listed in config.toml:
-# ReadWritePaths=/srv/workspaces/demo-review
+# List the existing workspace and data directories the service account should be able to write.
+# The Telegram owner grants access within this OS limit.
+# ReadWritePaths=/srv/workspaces/demo /data/log
 
 [Install]
 WantedBy=multi-user.target

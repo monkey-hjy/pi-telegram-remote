@@ -8,9 +8,13 @@ agent_dir = "~/.pi/agent"
 live_preview = false
 # 任务过程及完成报告默认使用原生 Rich Messages；不需启用 Widget。
 
+# 可选：不论谁批准都不允许 Bot 访问的额外目录（例如生产部署目录）。
+[permissions]
+protected_paths = []
+
 [[projects]]
 name = "demo"
 path = "/srv/workspaces/demo"
-mode = "read-only" # 默认只读。只有独立 Git linked worktree 可以使用 "reviewed-worktree"。
+mode = "workspace" # 指定专用工作区，普通文件免审批；也可显式选 read-only 或 reviewed-worktree。
 # 如果桌面 Pi 显式设置了 --session-dir，在此填写该项目实际的会话目录。
 # session_dir = "/home/pi-user/.local/share/pi-demo-sessions"

@@ -29,7 +29,25 @@ class FixtureModel(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
         last = body["messages"][-1]
-        if last.get("role") == "user" and "先修复配置" in str(last.get("content")):
+        tool = None
+        if last.get("role") == "user":
+            prompt = str(last.get("content"))
+            if "先修复配置" in prompt:
+                tool = (
+                    "project_replace",
+                    {"path": "sample.txt", "old": "old", "new": "new"},
+                )
+            elif "移动日志文件" in prompt:
+                tool = (
+                    "project_fs",
+                    {
+                        "action": "move",
+                        "path": str(self.server.source),
+                        "destination": str(self.server.destination),
+                        "reason": "按要求整理日志",
+                    },
+                )
+        if tool:
             delta = {
                 "role": "assistant",
                 "tool_calls": [
@@ -38,10 +56,8 @@ class FixtureModel(BaseHTTPRequestHandler):
                         "id": "call_fixture_1",
                         "type": "function",
                         "function": {
-                            "name": "project_replace",
-                            "arguments": json.dumps(
-                                {"path": "sample.txt", "old": "old", "new": "new"}
-                            ),
+                            "name": tool[0],
+                            "arguments": json.dumps(tool[1]),
                         },
                     }
                 ],
@@ -192,7 +208,10 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     mid = next(iter(bot.pending.values())).card
                     self.assertEqual((p.root / "sample.txt").read_text(), "value=old\n")
                     await bot.update(click(tg.button(mid, "仅允许这一次"), mid))
-                    await until(lambda: bot.run is None, 12)
+                    await until(
+                        lambda: bot.run is None and not db.process_cleanup(bot.scope),
+                        12,
+                    )
                     self.assertEqual((p.root / "sample.txt").read_text(), "value=new\n")
                     self.assertEqual(
                         (home / "repo" / "sample.txt").read_text(), "value=old\n"
@@ -200,7 +219,12 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(server.requests), 3)
                     self.assertEqual(
                         {t["function"]["name"] for t in server.requests[1]["tools"]},
-                        {"project_list", "project_read", "project_replace"},
+                        {
+                            "project_fs",
+                            "project_list",
+                            "project_read",
+                            "project_replace",
+                        },
                     )
                     self.assertIn("'type': 'table'", str(tg.messages))
                     original = bot.file
@@ -215,7 +239,10 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bot.sid, sid)
                     await bot.configure("model", ("fixture", "fixture"))
                     await bot.update(message("继续上次的工作"))
-                    await until(lambda: bot.run is None, 12)
+                    await until(
+                        lambda: bot.run is None and not db.process_cleanup(bot.scope),
+                        12,
+                    )
                     request = json.dumps(
                         server.requests[-1]["messages"], ensure_ascii=False
                     )
@@ -224,6 +251,27 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("继续上次的工作", request)
                     self.assertEqual(bot.file, original)
                     self.assertEqual(len(list(p.sessions.glob("*.jsonl"))), 1)
+                    data = home / "data"
+                    data.mkdir()
+                    server.source = data / "entry.log"
+                    server.destination = data / "archive.log"
+                    server.source.write_text("verified")
+                    await bot.update(message("/grant " + str(data)))
+                    mid = tg.counter
+                    await bot.update(click(tg.button(mid, "完整文件管理"), mid))
+                    await bot.update(click(tg.button(mid, "确认永久授权"), mid))
+                    await bot.update(message("移动日志文件"))
+                    await until(
+                        lambda: (
+                            (bot.run is None and not db.process_cleanup(bot.scope))
+                            or bool(bot.pending)
+                        ),
+                        12,
+                    )
+                    self.assertFalse(bot.pending)
+                    self.assertFalse(server.source.exists())
+                    self.assertEqual(server.destination.read_text(), "verified")
+                    self.assertIn("已移动到", str(server.requests[-1]["messages"][-1]))
             finally:
                 await bot.shutdown()
                 db.db.close()

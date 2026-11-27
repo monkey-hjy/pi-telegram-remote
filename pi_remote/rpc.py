@@ -35,10 +35,10 @@ class Pi:
         self.dead = False
 
     async def start(self, config, project, sid, file, lease):
-        names = ["project_list", "project_read"] + (
+        names = ["project_fs", "project_list", "project_read"] + (
             ["project_replace"] if project.writable else []
         )
-        self.marker = "PI_REMOTE_READY_V1:" + ",".join(names)
+        self.marker = "PI_REMOTE_READY_V2:" + ",".join(names)
         env = {
             k: v
             for k, v in os.environ.items()
@@ -61,7 +61,7 @@ class Pi:
             "--tools",
             ",".join(names),
             "--append-system-prompt",
-            "You are working through a single-owner mobile interface. Use only the listed project tools. No shell, test runner, Git push or deployment is available here. Never report running tests or making a change that has not actually completed. Ask for a smaller change if a file cannot be safely reviewed.",
+            "You are working through a single-owner mobile interface. Use only the listed tools. For absolute paths outside the workspace, request the actual operation via project_fs; the bridge checks OS access and asks the owner. Use project_fs for create/write/mkdir, reversible trash and no-overwrite move (destination includes the final name). Trusted workspaces and explicitly granted full-management directories do not need repeated approval; source and destination permissions are independent. Respect explicit project modes. No shell, elevation, Git push or deployment is available here. Never report running tests or making a change that has not actually completed. Ask for a smaller change if a file cannot be safely reviewed.",
             "--session-dir",
             str(project.sessions),
             *(["--session", str(file)] if file else ["--session-id", sid]),

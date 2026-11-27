@@ -6,7 +6,7 @@
 
 需要 Python **3.11+**、可运行并配置好模型的 **Pi Coding Agent**，以及可以出站访问 Telegram Bot API 的网络。不需要公网入站端口。桥接代码只依赖 Python 标准库；受信工具扩展使用 Pi 自带的运行时。已用 Pi **1.1.0** 验证；旧版本缺少禁用 MCP 等隔离参数或安全握手时不启动远程 Pi。
 
-**在 Mac 上试跑：** 准备好本机的 `config.toml`（`owner_id` 是你的个人数字 ID，而非 Bot 的 ID），从终端执行 `./start-mac.command`，或在 Finder 双击该文件。看到 `Telegram Bot Token` 提示后粘贴完整 Token 并回车；输入不回显，不写入文件或 shell 历史。看到 `已验证 @...` 后，在手机私聊对应机器人，发 `/start`。如果配置的是仓库内的 `examples/mac-smoke` 只读示例，可试「读取验收样例.md，把三项结果用表格发给我」。终端需保持打开；`Ctrl+C` 停止，下次启动重新输入 Token。不要与 Takopi 或其他接收消息的服务同时使用一个 Bot。
+**在 Mac 上试跑：** 准备好本机的 `config.toml`（`owner_id` 是你的个人数字 ID，而非 Bot 的 ID），从终端执行 `./start-mac.command`，或在 Finder 双击该文件。脚本优先读取已导出的 `TELEGRAM_BOT_TOKEN`。缺少变量时会提示在终端隐藏输入。看到 `已验证 @...` 后，在手机私聊对应机器人，发 `/start`。如果配置的是仓库内的 `examples/mac-smoke` 试跑项目，可试「读取验收样例.md，把三项结果用表格发给我」。前台试跑时保持终端打开，按 `Ctrl+C` 停止。不要与 Takopi 或其他接收消息的服务同时使用一个 Bot。
 
 在项目根目录进行配置（示例使用 Ubuntu Bash）：
 
@@ -15,7 +15,7 @@
 cp -n config.example.toml config.toml
 chmod 600 config.toml
 # 编辑 config.toml：填本人 Telegram 数字 ID 和一个实际存在的项目绝对路径。
-# 首次建议保留 mode = "read-only"；agent_dir 与电脑通过 SSH 使用的 Pi 一致。
+# 专用工作区使用 mode = "workspace"，agent_dir 与电脑通过 SSH 使用的 Pi 一致。
 python3 -m pi_remote doctor  # 离线检查，不需要 Bot Token，不会调用模型
 
 # 用 BotFather 为这个工具准备独立的 Bot。不要复用正在运行 Takopi 的 Bot。
@@ -36,7 +36,7 @@ systemd 等无交互终端默认拒绝 root 启动。管理员确认安全后，
 python3 -m pi_remote --config /etc/pi-telegram-remote/config.toml run --confirm-root
 ```
 
-这个参数只确认当前启动，不会提权，也不能在 Telegram 中设置。若把它写入 systemd 的 `ExecStart`，它会对该单元之后的每次启动生效；随仓库提供的服务模板仍默认用 `piagent`。以 root 运行时，确保其他用户不能改写服务程序、Pi 可执行文件和配置，并使用 root 自己的私有状态目录（`0700`）。项目白名单、只读模式和逐次写入审批保持不变，但它们不替代操作系统的权限隔离。
+这个参数只确认当前启动，不会提权，也不能在 Telegram 中设置。若把它写入 systemd 的 `ExecStart`，它会对该单元之后的每次启动生效；随仓库提供的服务模板仍默认用 `piagent`。以 root 运行时，确保其他用户不能改写服务程序、Pi 可执行文件和配置，并使用 root 自己的私有状态目录（`0700`）。文件权限由运行账号、项目模式和手机授权共同决定。
 
 ## 手机接手电脑上的任务
 
@@ -73,18 +73,43 @@ python3 -m pi_remote desktop demo 会话ID     # 接续手机已经释放的原�
 
 在本人 Bot 私聊发 **`/richcheck`**。无需调用模型：它用 `sendRichMessage` 创建临时卡，用 `editMessageText` 的 `rich_message` 参数编辑同一条消息，再发正式样例并删除临时卡。只有发送、编辑回执中确实出现 `Message.rich_message.blocks`、样例表格与代码内容匹配、折叠块中有原生表格、删除成功才报通过。请在手机上再展开「运行详情」并检查代码里的 `<` 和 `&`。HTTP 200 或纯文本回退不算通过。
 
-已有 Bot 正在运行、只想单独验收时，可从项目目录运行 `./start-mac.command --richcheck`，按提示在本机隐藏输入 Token。这只向已配置的本人私聊发样例，不启动第二个轮询进程；要让日常对话使用新代码，仍需重启原桥接服务。
+已有 Bot 正在运行、只想单独验收时，可从项目目录运行 `./start-mac.command --richcheck`，脚本可直接使用环境中的 Token。这只向已配置的本人私聊发样例，不启动第二个轮询进程；要让日常对话使用新代码，仍需重启原桥接服务。
 
 模型只会在提供公开摘要时显示「思考摘要」（例如 Responses 的 `reasoning_summary_text` 事件）；原始内部推理、加密数据和签名不发送。摘要不进最终报告或桥接数据库。最终投递不确定时不重复发送，只将过程卡改为投递提示；删除被拒绝时改写原卡，短时断网则稍后或重启后继续清理。此清理指 Telegram 聊天，不删除 Pi 原会话或修改手机通知历史。
 
 格式依据：[原生 Rich Messages](https://core.telegram.org/bots/api#sendrichmessage) · [编辑富消息](https://core.telegram.org/bots/api#editmessagetext) · [块结构与限制](https://core.telegram.org/bots/api#rich-message-formatting-options)。普通消息不是用 MarkdownV2 冒充富消息；`answerCallbackQuery` 这类原生按钮提示按平台限制仍是简短文本。
 
-## 能做什么，不能做什么
+## 手机文件管理
 
-- 只接受配置的数字用户 ID 在本人私聊中的操作。手机仅能浏览、读取明确授权项目中的小型普通文本文件；默认没有写工具。隐藏路径、符号链接、多重硬链接和部分敏感文件被拒绝。常见密钥格式会被过滤，但**不要把仓库中的敏感数据、历史对话或 Telegram 当成可完全自动脱敏的内容**。Bot 对话不是端到端加密。
-- 确需编辑时，把**独立 Git linked worktree**作为单独项目配置 `mode = "reviewed-worktree"`。普通检出或生产目录保持只读。每次只允许一处已有文本替换：先展示差异并等待本人批准，等待中的工具再一次性确认，写前重新校验文件。拒绝、超时、过期按钮不写；不会自动提交、推送或部署。锁不是操作系统沙箱，应使用专用低权限账号和不可写的部署目录，隔离工作树也不要与不受信任的本地写入者共享。
-- 手机端不加载项目扩展、MCP、技能或上下文文件，不提供 Bash、任意测试命令、创建/删除文件、远程 Git 或实时终端接管。设计稿中的「重跑测试」是目标体验，**当前版本不会执行服务器测试命令**。终端包装器不限制人工桌面 Pi 的原生权限，不能替代系统隔离。
-- 桥接数据库在 `state_dir`（目录权限 `0700`），保存投递游标、运行状态、交接指纹及审批回执，不额外存储对话和 diff；Pi 自己的 JSONL 才是会话历史。排队消息与授权不跨进程恢复。崩溃时宁可漏接一条需重新发送的消息，也不重复执行可能已经开始的任务。
+在 `config.toml` 的 `[[projects]]` 中，将专用工作目录设为 `mode = "workspace"`。该目录里的普通文件可以直接读取、新建、修改、删除或移动，也可以创建子目录。配置示例使用此模式。旧配置省略 `mode` 时继续只读，显式配置的 `read-only` 和 `reviewed-worktree` 也继续生效。后者只允许在独立 Git 工作树中审批单次文本替换。
+
+| 手机上要做的事 | 操作 |
+|---|---|
+| 临时查看外部日志 | 发「读取 /data/log/xxx.log」。Bot 先检查服务账号的访问权限，通过后展示申请。点「仅允许这一次」，结果才交给当前 Pi 会话。 |
+| 长期允许一个文件或目录 | 在申请卡上选具体文件、`/data/log` 或 `/data`。可以只记住当前操作，也可在目录确认页点「改选完整文件管理」。卡片会显示完整范围。 |
+| 主动允许一个目录 | 发 `/grant /data/log`，点「完整文件管理」，核对目录后点「确认永久授权」。该目录及同一挂载内的子项都适用。 |
+| 管理已有授权 | 发 `/permissions` 查看和撤销。权限绑定本人、Bot、项目、运行账号和文件对象。服务重启后保留。已经撤销的授权不能用于执行等待中的操作。 |
+| 移动或改名 | 说出来源和包含新名字的完整目标路径。两个位置都已授权时直接执行。缺少权限时，同一张卡列出两端的授权状态。新建和移动遇到同名目标都会停止。 |
+| 删除与还原 | 删除会将对象移入回收站。部署机上用 `python3 -m pi_remote trash-list` 查看编号，使用同一配置运行 `python3 -m pi_remote restore 编号` 还原。还原需要原父目录存在且原位置空闲。 |
+
+系统权限取决于 **Bot 进程的有效账号**。例如用 root 登录 SSH、用 `piagent` 运行服务时，每次文件操作都按 `piagent` 校验。OS 可检测的拒绝会直接返回。实际执行前再次检查双方的权限、对象和目标位置。
+
+目录授权覆盖普通数据文件。符号链接、多重硬链接、设备、受保护的系统与凭据路径以及桥接自身的配置和状态仍受限制。项目外的 Git 检出、系统安装位置和外部可执行文件限制写入。可将额外的生产目录列入 `[permissions].protected_paths`。服务器代码在本地或隔离区修改，经 Git 提交、推送及部署。
+
+每次文本或 Base64 写入最多 16 KiB。文本读取支持按行预览，大型 `.log` 返回尾部，Base64 读取适用于 16 KiB 以内的二进制文件。文件在同一挂载内移动时直接改名，支持二进制。跨挂载支持 32 MiB 以内的普通文件，校验内容后发布为私有副本，原件进回收站。目录移动和回收检查最多 1000 项、24 层。一次性授权的整目录操作先显示预检统计。
+
+### Ubuntu 后台运行和开机启动
+
+服务模板使用 `/etc/pi-telegram-remote/config.toml` 读取参数，从 `/etc/pi-telegram-remote/bot.env` 读取 `TELEGRAM_BOT_TOKEN=你的Token`。环境文件设为 root 所有、模式 `0600`。按部署机实际情况调整服务账号、Python 和 Pi 路径。模板启用了 `ProtectSystem=strict`，需要管理的工作目录和外部目录必须已存在，并加入服务的 `ReadWritePaths=`。手机授权受该挂载限制。
+
+在已通过 Git 获取对应版本的部署机上，安装调整好的 `pi-telegram-remote.service` 后，执行：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now pi-telegram-remote.service
+systemctl is-enabled pi-telegram-remote.service
+systemctl is-active pi-telegram-remote.service
+```
 
 ## 离线验证与真机验收
 

@@ -9,8 +9,10 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import file_access as fs
 from . import presentation, workspace
 from .config import Refused
+from .file_controls import FileControls, Ticket
 from .rich import payload
 from .rpc import Pi
 from .sessions import Catalog, inspect
@@ -105,6 +107,7 @@ class Bridge:
         self.tg.simple = self.simple
         self.scope = (self.tg.bot_id, self.cfg.owner)
         self.next_cleanup = 0.0
+        self.files = FileControls(self)
 
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
         return await self.ui.show(self.epoch, text, rows, mid, blocks=blocks)
@@ -191,7 +194,13 @@ class Bridge:
     async def home(self, mid=None, note=""):
         model = model_label(model_key(self.info.get("model")))
         name = brief(self.info.get("sessionName") or "新任务", 64)
-        mode = "审批后可改工作树" if self.project.writable else "只读"
+        mode = (
+            "受信工作区"
+            if self.project.trusted
+            else "审批后可改工作树"
+            if self.project.writable
+            else "项目内只读"
+        )
         text = f"Pi 控制台　·　{self.project.name}\n{name}　｜　{self.run.phase if self.run else '空闲'}\n模型：{model}\n推理：{self.info.get('thinkingLevel', '—')}　｜　{mode}"
         if self.deferred:
             text += "\n有设置将在下个任务生效。"
@@ -204,6 +213,7 @@ class Bridge:
                 [B("历史任务", "history"), B("会话节点", "nodes")],
                 [B("新建任务", "projects"), B("任务改名", "rename")],
                 [B("最近答复", "last"), B("释放给电脑", "release")],
+                [B("文件权限", "fs-manage")],
                 [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")],
             ],
             mid,
@@ -434,6 +444,8 @@ class Bridge:
             return await self.tg.card("请发一句纠正方向的话；不会撤销已经执行的操作。")
         if op == "stop":
             return await self.stop(arg)
+        if op.startswith("fs-"):
+            return await self.files.action(op, arg, mid)
         if op == "approval-detail":
             a = self.pending.get(arg[1])
             if not self.run or not a or a.run_id != self.run.id or a.card != mid:
@@ -482,6 +494,8 @@ class Bridge:
                     "stop": "停止当前任务",
                     "release": "释放给电脑",
                     "richcheck": "验证 Telegram 原生富消息",
+                    "permissions": "管理或撤销文件权限",
+                    "grant": "主动授权目录",
                 }
                 with suppress(TelegramError):
                     await self.tg.call(
@@ -501,6 +515,14 @@ class Bridge:
                 except TelegramError as e:
                     verdict = f"自检未确认（Telegram {e.code}）；没有重发测试样本。"
                 return await self.tg.card(verdict)
+            if text == "/permissions":
+                self.input = None
+                return await self.files.management()
+            if text == "/grant":
+                return await self.files.action("fs-new", None, None)
+            if text.startswith("/grant "):
+                self.input = None
+                return await self.files.direct(text[7:].strip())
             if text == "/stop":
                 return await self.stop(self.run.id if self.run else None)
             if text == "/release":
@@ -514,6 +536,12 @@ class Bridge:
                 return await self.history(text[3:].strip())
             if SECRET.search(text) or PRIVATE.search(text):
                 raise Refused("内容中含疑似凭据；没有转发给 Pi。请先移除。")
+            if self.input and self.input[0] == "fs-path":
+                _, scope = self.input
+                self.input = None
+                if scope != self.files.scope():
+                    raise Refused("项目已切换，请重新授权。")
+                return await self.files.direct(text)
             if text.startswith(("/", "!")):
                 raise Refused("不转发终端命令；请用 /menu 或发送自然语言任务。")
             if self.input:
@@ -638,16 +666,15 @@ class Bridge:
         deadline = e.get("_received", time.monotonic()) + 300
         try:
             src = e.get("placeholder", "")
-            if not isinstance(src, str) or len(src) > 20000:
+            if not isinstance(src, str) or len(src) > 65536:
                 raise Refused("工具参数过长。")
             req = json.loads(src)
             op = req["op"]
             args = req["args"]
             if not isinstance(args, dict):
                 raise Refused("工具参数无效。")
-            if op in ("list", "read"):
-                value = workspace.browse(self.project, op, args)
-                return await self.pi.answer(rid, True, value)
+            if op == "fs":
+                return await self.files.begin(rid, args, deadline)
             if op == "apply":
                 await self.expire_grants()
                 grant = self.authorized.pop(args.get("grant"), None)
@@ -658,8 +685,17 @@ class Bridge:
                     or self.pi.dead
                 ):
                     raise Refused("授权已失效，未写入。")
+                if isinstance(grant, Ticket):
+                    return await self.files.redeem(rid, grant)
                 ok = False
                 try:
+                    fs.policy(
+                        self.cfg,
+                        self.project,
+                        fs.canonical(self.project, grant.plan.path),
+                        "write",
+                        reviewed=True,
+                    )
                     workspace.apply(self.project, grant.plan)
                     ok = True
                     result = "已批准并写入隔离工作树"
@@ -684,6 +720,8 @@ class Bridge:
                 return
             if op != "replace" or len(self.pending) >= 4:
                 raise Refused("不允许的工具或待审批过多。")
+            target = fs.canonical(self.project, args.get("path"))
+            fs.policy(self.cfg, self.project, target, "write", reviewed=True)
             plan = workspace.prepare(self.project, args)
             key = (r.id, rid)
             a = Pending(r.id, plan, deadline, 0)
@@ -736,6 +774,8 @@ class Bridge:
         r = self.run
         if not a or not r or a.run_id != run_id or r.id != run_id:
             raise Refused("审批已处理或属于其他任务。")
+        if allow and isinstance(a, Ticket) and a.needs_preview and not a.manifest:
+            raise Refused("请先检查本次操作的目录范围。")
         del self.pending[
             rid
         ]  # Consume before side effects, even if reply delivery fails.
@@ -772,9 +812,10 @@ class Bridge:
         for nonce, a in list(self.authorized.items()):
             if all_grants or time.monotonic() >= a.expiry:
                 del self.authorized[nonce]
-                self.db.untrack_card(a.card)
-                with suppress(TelegramError):
-                    await self.panel("授权已失效，未写入。", [], a.card)
+                if a.card:
+                    self.db.untrack_card(a.card)
+                    with suppress(TelegramError):
+                        await self.panel("授权已失效，未执行。", [], a.card)
 
     async def events(self, pi):
         while True:
@@ -821,6 +862,7 @@ class Bridge:
                             "project_list": "列出目录",
                             "project_read": "读取文件",
                             "project_replace": "拟议修改",
+                            "project_fs": "文件操作",
                         }.get(tool, "项目工具")
                         r.phase = (
                             (

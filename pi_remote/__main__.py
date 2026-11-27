@@ -8,6 +8,7 @@ import subprocess
 import sys
 import uuid
 
+from . import file_access
 from .bridge import Bridge
 from .config import Refused, load
 from .rpc import FLAGS
@@ -21,6 +22,7 @@ def doctor(cfg):
         return subprocess.run(
             [cfg.pi, "--offline", flag],
             cwd=cfg.state.parent if cfg.state.parent.is_dir() else None,
+            env={k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"},
             capture_output=True,
             text=True,
             timeout=8,
@@ -41,7 +43,15 @@ def doctor(cfg):
     print(
         "项目："
         + ", ".join(
-            f"{p.name}（" + ("修改需审批" if p.writable else "只读") + "）"
+            f"{p.name}（"
+            + (
+                "受信工作区"
+                if p.trusted
+                else "修改需审批"
+                if p.writable
+                else "项目内只读"
+            )
+            + "）"
             for p in cfg.projects.values()
         )
     )
@@ -174,6 +184,9 @@ def main(argv=None):
     hand.add_argument("project")
     hand.add_argument("session_id")
     hand.add_argument("--confirm-closed", action="store_true", required=True)
+    sub.add_parser("trash-list", help="本机列出回收记录")
+    recover = sub.add_parser("restore", help="本机还原回收对象，不覆盖原路径上的新文件")
+    recover.add_argument("receipt_id")
     term = sub.add_parser("desktop", help="用互斥锁启动桌面 Pi，正常退出后自动交接")
     term.add_argument("project")
     term.add_argument("session_id", nargs="?")
@@ -193,7 +206,12 @@ def main(argv=None):
         st = State(cfg.state)
         catalog = Catalog()
         try:
-            if args.cmd == "sessions":
+            if args.cmd == "trash-list":
+                for key, status, path in st.trash_items():
+                    print(f"{key}\t{status}\t{path}")
+            elif args.cmd == "restore":
+                print("已还原：" + str(file_access.restore(st, args.receipt_id)))
+            elif args.cmd == "sessions":
                 for s in catalog.list(cfg.projects.values(), args.query):
                     print(f"{s.project.name}\t{s.sid}\t{s.title}")
             else:
