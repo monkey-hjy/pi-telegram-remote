@@ -71,7 +71,6 @@ class FileControls:
         scope = self.scope()
         rows = b.db.file_permissions(scope)
         source = fs.preflight(b.cfg, b.project, req)
-        self.check_grant_roots(source, rows)
         plans = [source]
         if req.op == "move":
             plans.append(file_move.preflight(b.cfg, b.project, source))
@@ -99,18 +98,6 @@ class FileControls:
         if not r.waiting_since:
             r.waiting_since = time.monotonic()
         r.nodes.append("等待文件授权：" + fs.OPS[req.op])
-
-    def check_grant_roots(self, plan, rows):
-        if (
-            plan.is_dir
-            and plan.req.op in ("trash", "move")
-            and any(
-                fs.denied_within(Path(target), Path(plan.path))
-                and ident.startswith(fs.DIRECTORY_ID_PREFIX)
-                for _, _, target, ident in rows
-            )
-        ):
-            raise Refused("请先撤销目录本身或其子目录的长期授权，再移动或回收。")
 
     def scope_options(self, a):
         options = {}
@@ -234,7 +221,6 @@ class FileControls:
             if a.scope != self.scope():
                 raise Refused("项目或服务账号发生变化。")
             rows = b.db.file_permissions(a.scope)
-            self.check_grant_roots(p, rows)
             for e in a.endpoints:
                 current = fs.preflight(b.cfg, b.project, e.plan.req)
                 fs.same(e.plan, current)
@@ -343,27 +329,24 @@ class FileControls:
     async def direct(self, value, mid=None):
         if not Path(value).is_absolute():
             raise Refused("请给出目录的完整绝对路径。")
-        target = fs.canonical(self.b.project, value)
-        available = []
-        for cat, label in fs.LABEL.items():
-            try:
-                fs.scope_probe(self.b.cfg, self.b.project, target, cat)
-            except Refused:
-                continue
-            available.append([B(label, "fs-direct", (target, cat))])
-        if not available:
-            raise Refused("系统账号无相应权限，或该目录受保护，不能授权。")
+        target = fs.resolved_target(self.b.project, value, directory_target=True)
+        ident = fs.scope_probe(self.b.cfg, self.b.project, target, "manage")
+        options = [
+            [B(label, "fs-direct", (target, cat, ident))]
+            for cat, label in fs.LABEL.items()
+        ]
         return await self.b.panel(
-            f"主动授权目录\n{target}\n请选择要记住的权限（不会自动包含其他权限）。",
-            available + [[B("取消", "fs-manage")]],
+            f"主动授权目录\n{target}\n请选择权限范围。",
+            options + [[B("取消", "fs-manage")]],
             mid,
         )
 
     def confirm_text(self, path, cat, isdir):
         return (
             f"确认长期授权？\n项目：{self.b.project.name}\n范围：{path}\n"
-            + ("目录及同一挂载内的子项" if isdir else "仅当前这个文件对象")
-            + f"\n权限：{fs.LABEL[cat]}\n重启后保留。系统权限每次重查；可在 /permissions 撤销。"
+            + ("目录及其子项" if isdir else "仅当前这个文件对象")
+            + f"\n权限：{fs.LABEL[cat]}\n服务账号 UID：{os.geteuid()}。重启后保留，可在 /permissions 撤销。"
+            + "\n每次操作按该账号的实际权限执行。"
         )
 
     async def action(self, op, arg, mid):
@@ -379,8 +362,9 @@ class FileControls:
                 mid,
             )
         if op == "fs-direct":
-            path, cat = arg
-            ident = fs.scope_probe(b.cfg, b.project, path, cat)
+            path, cat, ident = arg
+            if fs.scope_probe(b.cfg, b.project, path, cat) != ident:
+                raise Refused("目录已改变，请重新申请。")
             return await b.panel(
                 self.confirm_text(path, cat, True),
                 [
@@ -433,12 +417,14 @@ class FileControls:
         if op == "fs-page":
             key, page = arg
             return await self.approval(key, self.pending(key, mid), page)
-        if op in ("fs-pick", "fs-full", "fs-remember"):
+        if op in ("fs-pick", "fs-scope", "fs-remember"):
             key, t, ident, isdir, *selection = arg
             a = self.pending(key, mid)
             if (t, ident, isdir) not in self.scope_options(a):
                 raise Refused("范围已改变，请重新申请。")
-            cat = selection[0] if selection else a.plan.category
+            cat = (
+                selection[0] if selection else ("manage" if isdir else a.plan.category)
+            )
             self.check_remembered_scope(a, t, ident, isdir, cat)
             if op != "fs-remember":
                 rows = [
@@ -451,23 +437,14 @@ class FileControls:
                         )
                     ]
                 ]
-                if isdir and cat != "manage":
-                    try:
-                        can_manage = (
-                            fs.scope_probe(b.cfg, b.project, t, "manage") == ident
-                        )
-                    except Refused:
-                        can_manage = False
-                    if can_manage:
-                        rows.append(
-                            [
-                                B(
-                                    "改选完整文件管理",
-                                    "fs-full",
-                                    (key, t, ident, isdir, "manage"),
-                                )
-                            ]
-                        )
+                if isdir:
+                    other = a.plan.category if cat == "manage" else "manage"
+                    label = (
+                        "仅记住本次操作的权限"
+                        if cat == "manage"
+                        else "改选完整文件管理"
+                    )
+                    rows.append([B(label, "fs-scope", (key, t, ident, isdir, other))])
                 rows.append([B("返回", "fs-page", (key, 0)), B("拒绝", "deny", key)])
                 return await b.panel(
                     self.confirm_text(t, cat, isdir) + "\n同时允许本次操作：" + a.paths,

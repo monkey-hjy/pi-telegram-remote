@@ -68,21 +68,23 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
         )
         await self.b.update(click(key, mid, owner=owner))
 
-    async def remember(self, rid, target):
+    async def remember(self, rid, target, *, only_current=False):
         card = self.b.pending[rid].card
         await self.button(card, "fs-pick", lambda arg: arg[1] == target)
         self.assertIn(str(target), self.t.visible(card))
+        if only_current:
+            await self.button(card, "fs-scope")
         await self.button(card, "fs-remember")
         return await self.use(rid)
 
     async def test_trusted_workspace_all_normal_operations_without_asking(self):
         for op, path, extra in [
-            ("mkdir", "sub", {}),
-            ("write", "sub/.note", {"content": "one"}),
-            ("write", "sub/.note", {"content": "two"}),
-            ("read", self.project.root / "sub/.note", {}),
-            ("list", "sub", {}),
-            ("trash", "sub", {}),
+            ("mkdir", ".github", {}),
+            ("write", ".github/.env.example", {"content": "one"}),
+            ("write", ".github/.env.example", {"content": "two"}),
+            ("read", self.project.root / ".github/.env.example", {}),
+            ("list", ".github", {}),
+            ("trash", ".github", {}),
         ]:
             r = await self.ask(op, path, **extra)
             self.assertNotIn(r, self.b.pending)
@@ -91,9 +93,11 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
             if op == "read":
                 self.assertEqual(value, "two")
         key = self.state.trash_items()[0][0]
-        self.assertFalse((self.project.root / "sub").exists())
+        self.assertFalse((self.project.root / ".github").exists())
         fs.restore(self.state, key)
-        self.assertEqual((self.project.root / "sub/.note").read_text(), "two")
+        self.assertEqual(
+            (self.project.root / ".github/.env.example").read_text(), "two"
+        )
         self.assertEqual(len(self.t.messages), 1)
 
     async def test_external_once_no_disclosure_before_live_redemption(self):
@@ -139,7 +143,7 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
 
     async def test_parent_grant_is_component_scoped_and_restart_safe(self):
         r = await self.ask("read", self.log)
-        await self.remember(r, self.data)
+        await self.remember(r, self.data, only_current=True)
         scope = self.b.files.scope()
         db2 = State(self.cfg.state)
         try:
@@ -258,17 +262,21 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
         fs.restore(self.state, key)
         self.assertEqual(file.read_text(), "changed after preview")
 
-    async def test_private_git_symlinks_hardlinks_and_explicit_readonly(self):
+    async def test_protected_paths_links_git_and_explicit_readonly(self):
         path = self.logs / "alias"
         path.symlink_to(self.log)
         link = self.logs / "hard.log"
         os.link(self.log, link)
+        protected = self.logs / "reserved"
+        protected.mkdir()
+        (protected / "note.txt").write_text("fixture")
+        self.b.cfg = replace(self.cfg, protected_paths=(protected,))
         n = self.t.counter
         for op, f in [
             ("read", path),
             ("read", link),
             ("list", self.cfg.state),
-            ("read", self.logs / ".env"),
+            ("read", protected / "note.txt"),
             ("trash", self.project.root),
         ]:
             with self.subTest(path=f):
@@ -352,7 +360,6 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
         rid = await self.ask("read", self.log)
         card = self.b.pending[rid].card
         await self.button(card, "fs-pick", lambda a: a[1] == self.data)
-        await self.button(card, "fs-full")
         self.assertIn("完整文件管理", self.t.visible(card))
         self.assertNotIn(
             "manage", str(self.state.file_permissions(self.b.files.scope()))
@@ -450,7 +457,6 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
         child = folder / "file"
         child.write_text("one")
         for src, dst in (
-            (self.logs, self.data / "renamed"),
             (folder, folder / "sub"),
             (self.project.root, self.data / "demo"),
         ):
@@ -524,3 +530,65 @@ class Permissions(unittest.IsolatedAsyncioTestCase):
         new.write_text("another object")
         self.assertIn(await self.ask("write", new, content="third"), self.b.pending)
         self.assertEqual(new.read_text(), "another object")
+
+    async def test_directory_grant_covers_hidden_and_executable_descendants(self):
+        data = self.base / "home"
+        data.mkdir()
+        await self.grant_directory(data)
+        cards = self.t.counter
+        for name in (".github", ".config", ".local"):
+            folder = data / name
+            await self.automatic("mkdir", folder)
+            item = folder / ".env.example"
+            await self.automatic("create", item, content="MODE=test")
+            item.chmod(0o700)
+            self.assertEqual(await self.automatic("read", item), "MODE=test")
+            await self.automatic("write", item, content="MODE=checked")
+            self.assertIn(name, await self.automatic("list", data))
+        await self.grant_directory(data / ".github")
+        cards = self.t.counter
+        await self.automatic(
+            "move", data / ".github", destination=str(data / "archive")
+        )
+        await self.automatic("trash", data / "archive")
+        self.assertEqual(self.t.counter, cards)
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses POSIX mode bits")
+    async def test_grant_traversable_parent_still_checks_each_mutation(self):
+        self.data.chmod(0o500)
+        self.addCleanup(self.data.chmod, 0o700)
+        await self.grant_directory(self.data)
+        self.assertEqual(await self.automatic("read", self.log), "outside fixture")
+        await self.automatic("create", self.logs / "new.log", content="fixture")
+        cards = self.t.counter
+        rid = await self.ask("create", self.data / "denied", content="fixture")
+        self.assertFalse(self.b.pi.responses[rid][0])
+        self.assertIn("无权", self.b.pi.responses[rid][1])
+        self.assertEqual(self.t.counter, cards)
+
+    async def test_filesystem_root_is_an_explicit_directory_grant(self):
+        path = Path("/")
+        rid = await self.ask("list", path)
+        self.assertIn(rid, self.b.pending)
+        await self.button(self.b.pending[rid].card, "deny")
+        # Only signed owner clicks can change this fixture database. The probe reads no files.
+        await self.grant_directory(path)
+        self.assertEqual(await self.automatic("read", self.log), "outside fixture")
+        rid = await self.ask("list", self.cfg.state)
+        self.assertFalse(self.b.pi.responses[rid][0])
+        rid = await self.ask("trash", path)
+        self.assertFalse(self.b.pi.responses[rid][0])
+
+    async def test_directory_alias_uses_real_scope_for_approval(self):
+        target = self.base / "elsewhere"
+        target.mkdir()
+        file = target / "sample.txt"
+        file.write_text("fixture")
+        alias = self.logs / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        await self.grant_directory(self.logs)
+        rid = await self.ask("read", alias / file.name)
+        card = self.b.pending[rid].card
+        self.assertIn(str(file), self.t.visible(card))
+        self.assertEqual(await self.remember(rid, target), (True, "fixture"))
+        self.assertEqual(await self.automatic("read", alias / file.name), "fixture")

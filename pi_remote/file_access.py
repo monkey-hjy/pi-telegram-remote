@@ -57,89 +57,6 @@ VAULT = ".pi-remote-trash"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 SEARCH = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) | DIR
 NOFOLLOW = os.O_NOFOLLOW | os.O_NONBLOCK
-PRIVATE_NAMES = {
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".gnupg",
-    ".kube",
-    ".docker",
-    ".config",
-    ".codex",
-    ".pi",
-    ".git",
-    ".github",
-    ".git-credentials",
-    ".gitconfig",
-    ".gitmodules",
-    ".envrc",
-    ".netrc",
-    "sudoers",
-    "keychain",
-    "credentials.json",
-    ".bashrc",
-    ".zshrc",
-    ".profile",
-    ".bash_profile",
-    ".npmrc",
-    ".pypirc",
-    "auth.json",
-    "models.json",
-    "shadow",
-    "gshadow",
-    "passwd",
-    "keychains",
-    "cookies",
-    "login data",
-    ".mozilla",
-    ".local",
-    ".zshenv",
-    ".zlogin",
-    "launchagents",
-    "launchdaemons",
-    "autostart",
-    "crontabs",
-    "authorized_keys",
-    VAULT,
-}
-SYSTEM = tuple(
-    map(
-        Path,
-        (
-            "/proc",
-            "/sys",
-            "/dev",
-            "/run",
-            "/private/var/db",
-            "/System",
-            "/etc/ssl/private",
-            "/etc/ssh",
-            "/etc/sudoers.d",
-        ),
-    )
-)
-NO_MUTATION = tuple(
-    map(
-        Path,
-        (
-            "/etc",
-            "/bin",
-            "/boot",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/usr",
-            "/opt",
-            "/var/lib",
-            "/var/spool",
-            "/var/log",
-            "/private/etc",
-            "/private/var/log",
-            "/Applications",
-            "/Library",
-        ),
-    )
-)
 
 
 def within(path, root):
@@ -169,78 +86,46 @@ def canonical(project, value):
     return project.root / Path(value)
 
 
-def secret_name(name):
-    s = name.casefold()
-    return (
-        not name.isprintable()
-        or CONTROL.search(name)
-        or s in PRIVATE_NAMES
-        or s.startswith((".env", "id_rsa", "id_ed25519", ".pi-remote-"))
-        or s.endswith(
-            (
-                ".env",
-                ".pem",
-                ".key",
-                ".p12",
-                ".pfx",
-                ".kdbx",
-                "_history",
-            )
-        )
-        or s.split(".", 1)[0]
-        in {
-            "token",
-            "tokens",
-            "secret",
-            "secrets",
-            "credentials",
-            "private-key",
-            "private_key",
-        }
-    )
+def resolved_target(project, value, *, directory_target=False):
+    """Resolve directory aliases before checking or showing a scope."""
+    path = canonical(project, value)
+    try:
+        if directory_target or path == Path("/"):
+            return path.resolve()
+        return path.parent.resolve() / path.name
+    except RuntimeError:
+        raise Refused("目录别名循环，无法定位实际路径。") from None
+    except OSError as exc:
+        raise Refused(os_error(exc)) from None
 
 
-def policy(cfg, project, path, category, *, reviewed=False, grant_scope=False):
+def policy(cfg, project, path, category, *, reviewed=False):
     protected = (
-        *SYSTEM,
         cfg.state,
         cfg.agent,
         *(p.sessions for p in cfg.projects.values()),
         *cfg.protected_paths,
+        Path(__file__).resolve().parent,
     )
-    if (
-        any(secret_name(n) for n in path.parts)
-        or any(denied_within(path, q) for q in protected)
-        or (cfg.config_file and denied_within(path, cfg.config_file))
-    ):
-        raise Refused("受保护的系统、配置或凭据路径，不能从手机放行。")
+    if cfg.config_file:
+        protected += (cfg.config_file, cfg.config_file.with_name("bot.env"))
+    if any(
+        n.casefold().startswith(".pi-remote-") or not n.isprintable()
+        for n in path.parts
+    ) or any(denied_within(path, q) for q in protected):
+        raise Refused("此路径属于桥接程序的运行数据或显式配置的保护范围。")
     if category == "view":
         return
-    if (
-        path == Path("/")
-        or any(denied_within(path, q) for q in NO_MUTATION)
-        or (
-            not grant_scope
-            and any(
-                denied_within(q, path)
-                for q in (*protected, *(p.root for p in cfg.projects.values()))
-            )
-        )
+    if any(n.casefold() == ".git" for n in path.parts) or any(
+        denied_within(q, path)
+        for q in (*protected, *(p.root for p in cfg.projects.values()))
     ):
-        raise Refused("不能修改系统目录、工作区根或包含受保护对象的目录。")
+        raise Refused("不能修改 Git 元数据、工作区根或包含受保护路径的目录。")
     for p in cfg.projects.values():
         if denied_within(path, p.root) and (
             p != project or not (p.trusted or (p.writable and reviewed))
         ):
-            raise Refused(
-                "该项目不允许直接写入；只读设置或已有工作树审批规则不能被外部授权覆盖。"
-            )
-    installed = Path(__file__).resolve().parent.parent
-    demo = installed / "examples" / "mac-smoke"
-    if (denied_within(path, installed) or denied_within(installed, path)) and not (
-        project.root == demo and within(path, demo)
-    ):
-        raise Refused("不能远程修改正在使用的桥接程序。")
+            raise Refused("该路径受项目模式或项目范围限制。")
 
 
 def os_error(exc):
@@ -457,7 +342,7 @@ class Plan:
 
 def request(project, args):
     op = args.get("action")
-    path = canonical(project, args.get("path"))
+    path = resolved_target(project, args.get("path"), directory_target=op == "list")
     line = args.get("line", 1)
     data = args.get("content", "")
     if op not in CATEGORIES or op == "move_in" or type(line) != int or line < 1:
@@ -491,7 +376,9 @@ def request(project, args):
         line,
         data if op in ("write", "create") else "",
         brief(args.get("reason", ""), 120),
-        str(canonical(project, args.get("destination"))) if op == "move" else None,
+        str(resolved_target(project, args.get("destination")))
+        if op == "move"
+        else None,
         encoding,
     )
 
@@ -501,14 +388,14 @@ def stamp(st, ident, mutating):
 
 
 @contextlib.contextmanager
-def opened(cfg, project, req, *, scope_dir=False):
+def opened(cfg, project, req):
     """Yield a metadata-only preflight and pinned handles. Never open a special file."""
     path = Path(req.path)
     cat = req.category
     op = req.op
     write = cat != "view"
     inside = within(path, project.root)
-    policy(cfg, project, path, cat, grant_scope=scope_dir)
+    policy(cfg, project, path, cat)
     with (
         directory(path.parent, forbid_git=write and not inside) as (parent, chain),
         contextlib.ExitStack() as stack,
@@ -518,39 +405,26 @@ def opened(cfg, project, req, *, scope_dir=False):
         try:
             st = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            if scope_dir or op not in ("write", "create", "mkdir", "move_in"):
+            if op not in ("write", "create", "mkdir", "move_in"):
                 raise
             st = None
         is_dir = bool(st and stat.S_ISDIR(st.st_mode))
         ident = None
         if st and not is_dir and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
             raise Refused("不访问符号链接、硬链接或设备等特殊对象。")
-        if scope_dir and not is_dir:
-            raise Refused("请选择已存在的真实目录。")
-        if not scope_dir:
-            if op in ("mkdir", "create", "move_in") and st:
-                raise Refused("目标已存在，不覆盖。")
-            if (
-                op == "list"
-                and not is_dir
-                or is_dir
-                and op in ("read", "write", "create")
-            ):
-                raise Refused("请求操作与对象类型不匹配。")
+        if op in ("mkdir", "create", "move_in") and st:
+            raise Refused("目标已存在，不覆盖。")
+        if (op == "list" and not is_dir) or (
+            is_dir and op in ("read", "write", "create")
+        ):
+            raise Refused("请求操作与对象类型不匹配。")
         if st:
-            if (
-                write
-                and not is_dir
-                and (
-                    st.st_mode & (stat.S_ISUID | stat.S_ISGID)
-                    or (not inside and st.st_mode & 0o111)
-                )
-            ):
-                raise Refused("不修改特权或外部可执行文件。")
+            if write and not is_dir and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+                raise Refused("不修改设置了 setuid 或 setgid 的文件。")
             if is_dir:
                 flags = (
                     (os.O_RDONLY | DIR)
-                    if cat == "view" or (op in ("trash", "move") and not scope_dir)
+                    if cat == "view" or op in ("trash", "move")
                     else SEARCH
                 )
             elif op == "read":
@@ -589,9 +463,7 @@ def opened(cfg, project, req, *, scope_dir=False):
                 else:
                     raise Refused("不直接修改外部 Git 检出。")
         if write:
-            if is_dir and scope_dir:
-                writable_dir(fd)
-            elif op == "write" and st is not None:
+            if op == "write" and st is not None:
                 if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
                     raise OSError(errno.EROFS, "readonly")
             else:
@@ -604,23 +476,17 @@ def opened(cfg, project, req, *, scope_dir=False):
                     raise PermissionError(errno.EPERM, "sticky directory")
             if fd is not None:
                 check_flags(fd)
-        if inside and write and project.root in chain:
-            volume = chain[project.root].rsplit(":", 1)[-1]
-            if any(
-                v.rsplit(":", 1)[-1] != volume
-                for q, v in chain.items()
-                if within(q, project.root)
-            ):
-                raise Refused("工作区内不能通过嵌套挂载修改其他卷。")
+        if op in ("trash", "move") and mount(fd) != mount(parent):
+            raise Refused("不能移动或回收挂载点本身。")
         plan = Plan(
             req, tuple(chain.items()), stamp(st, ident, write) if st else None, is_dir
         )
         yield plan, parent, fd
 
 
-def preflight(cfg, project, req, *, scope_dir=False):
+def preflight(cfg, project, req):
     try:
-        with opened(cfg, project, req, scope_dir=scope_dir) as (plan, _, __):
+        with opened(cfg, project, req) as (plan, _, __):
             return plan
     except OSError as exc:
         raise Refused(os_error(exc)) from None
@@ -635,72 +501,35 @@ def scope_key(bot_scope, project):
         )
 
 
-def rememberable(path, category):
-    # An actual /data directory is valid. The entire host, system/account roots are not.
-    return path not in {
-        Path("/"),
-        Path.home(),
-        *map(
-            Path,
-            (
-                "/root",
-                "/home",
-                "/Users",
-                "/private",
-                "/var",
-                "/tmp",
-                "/private/tmp",
-                "/private/var",
-                "/Volumes",
-                "/mnt",
-                "/media",
-            ),
-        ),
-    } and not any(
-        denied_within(path, p)
-        for p in (*SYSTEM, *(NO_MUTATION if category != "view" else ()))
-    )
-
-
 def stable(ident):
     return ident.rsplit(":", 1)[0]
 
 
 def choices(plan):
-    # A directory grant never flows across a nested mount, even if both have the same st_dev.
-    result = []
-    m = None
-    for p, i in reversed(plan.anchors):
-        here = i.rsplit(":", 1)[-1]
-        if m is not None and m != here:
-            break
-        m = here
-        if rememberable(p, plan.category) and i.split(":")[3] != "0":
-            result.append((p, stable(i)))
-    return result
+    return [
+        (path, stable(ident))
+        for path, ident in reversed(plan.anchors)
+        if ident.split(":")[3] != "0"
+    ]
 
 
 def scope_probe(cfg, project, path, category, is_dir=True):
-    if category not in LABEL or not rememberable(path, category):
-        raise Refused("不能为这个范围建立长期授权。")
-    if category == "manage":
-        if not is_dir:
-            raise Refused("完整管理只能授给目录。")
-        # Verify listing and namespace modification on the directory itself. Child ACLs are never inferred.
-        # Both checks must observe the same physical directory.
-        view = scope_probe(cfg, project, path, "view", True)
-        write = scope_probe(cfg, project, path, "write", True)
-        if view != write:
-            raise Refused("目录已改变，未授权。")
-        return view
-    op = {
-        "view": "list" if is_dir else "read",
-        "write": "write",
-        "trash": "trash",
-        "move": "move",
-    }[category]
-    plan = preflight(cfg, project, Request(str(path), op), scope_dir=is_dir)
-    ident = dict(plan.anchors)[path]
+    if category not in LABEL or (category == "manage" and not is_dir):
+        raise Refused("完整文件管理只能授给目录。")
+    if is_dir:
+        policy(cfg, project, path, "view")
+        try:
+            with directory(path) as (fd, chain):
+                permitted(fd, ".", os.X_OK)
+                ident = chain[path]
+        except OSError as exc:
+            raise Refused(os_error(exc)) from None
+    else:
+        op = {"view": "read", "write": "write", "trash": "trash", "move": "move"}[
+            category
+        ]
+        plan = preflight(cfg, project, Request(str(path), op))
+        ident = dict(plan.anchors)[path]
     if ident.split(":")[3] == "0":
         raise Refused("文件系统未提供创建时间，只能单次授权。")
     return stable(ident)
@@ -714,11 +543,7 @@ def matching(rows, plan):
             or by_path.get(Path(target)) != ident
         ):
             continue
-        if (
-            plan.is_dir
-            and plan.req.op in ("trash", "move")
-            and (target == plan.path or category != "manage")
-        ):
+        if plan.is_dir and plan.req.op in ("trash", "move") and target == plan.path:
             continue
         return key
     return None
@@ -766,17 +591,11 @@ def same(plan, other):
 
 
 def auto_workspace(project, plan):
-    if not within(Path(plan.path), project.root):
-        return False
-    anchors = dict(plan.anchors)
-    rootid = anchors.get(project.root)
-    if not rootid or any(
-        v.rsplit(":", 1)[-1] != rootid.rsplit(":", 1)[-1]
-        for p, v in plan.anchors
-        if within(p, project.root)
-    ):
-        return False
-    return project.trusted or plan.category == "view"
+    return (
+        project.root in dict(plan.anchors)
+        and within(Path(plan.path), project.root)
+        and (project.trusted or plan.category == "view")
+    )
 
 
 def listing(cfg, project, path, fd):
@@ -802,9 +621,6 @@ def tree_info(cfg, project, path, fd, *, destination=None):
     count = size = 0
     volume = mount(fd)
     base = path
-    inside = within(path, project.root) and (
-        destination is None or within(destination, project.root)
-    )
 
     def walk(path, fd, depth):
         nonlocal count, size
@@ -827,7 +643,6 @@ def tree_info(cfg, project, path, fd, *, destination=None):
                 stat.S_ISREG(st.st_mode)
                 and st.st_nlink == 1
                 and not st.st_mode & (stat.S_ISUID | stat.S_ISGID)
-                and (inside or not st.st_mode & 0o111)
             ):
                 flags = (
                     getattr(os, "O_PATH", getattr(os, "O_EVTONLY", os.O_RDONLY))
@@ -835,9 +650,7 @@ def tree_info(cfg, project, path, fd, *, destination=None):
                 )
                 size += st.st_size
             else:
-                raise Refused(
-                    "目录含受保护对象、链接、外部非数据文件或特殊文件，请拆分回收。"
-                )
+                raise Refused("目录含链接、特权文件或设备等特殊对象，请拆分处理。")
             child = os.open(name, flags, dir_fd=fd)
             try:
                 got = os.fstat(child)
@@ -1000,8 +813,6 @@ def execute(cfg, project, db, plan, manifest=None, *, full=False, trash_root=Non
             return "已写入文件", "已写入文件", written
         if op != "trash":
             raise Refused("不支持的操作。")
-        if mount(fd) != mount(parent):
-            raise Refused("不回收挂载点。")
         if plan.is_dir:
             info = tree_info(cfg, project, path, fd)
             if not (auto_workspace(project, plan) or full) and (

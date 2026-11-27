@@ -28,10 +28,6 @@ def preflight(cfg, project, source):
     if dst == path or (source.is_dir and fs.denied_within(dst, path)):
         raise Refused("源和目标相同，或目标在源目录内部。")
     dest = fs.preflight(cfg, project, fs.Request(str(dst), "move_in"))
-    src_id = dict(source.anchors)[path]
-    parent_id = dict(source.anchors)[path.parent]
-    if src_id.rsplit(":", 1)[-1] != parent_id.rsplit(":", 1)[-1]:
-        raise Refused("不能移动挂载点。")
     if cross_volume(source, dest):
         if source.is_dir:
             raise Refused("跨卷只支持普通文件，不递归复制目录。")
@@ -88,12 +84,6 @@ def execute(
         fs.same(dest, d)
         if source.req.destination != dest.path:
             raise Refused("目标与批准的移动请求不一致。")
-        if (
-            os.fstat(fd).st_mode & 0o111
-            and not s.is_dir
-            and not fs.within(dst, project.root)
-        ):
-            raise Refused("不向工作区外转移可执行文件。")
         if cross_volume(s, d):
             if s.is_dir or s.stamp[2] > MAX_CROSS:
                 raise Refused("跨卷不支持此目录或文件大小。")
