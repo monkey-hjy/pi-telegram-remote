@@ -14,21 +14,46 @@ from .rich import payload
 from .rpc import Pi
 from .sessions import Catalog, inspect
 from .telegram import TelegramError
-from .text import brief, clean, public_texts, visible_content
+from .text import (
+    TOOL_LABELS,
+    brief,
+    clean,
+    compact_tokens,
+    context_summary,
+    format_duration_ms,
+    progress_bar,
+    public_texts,
+    tool_desc,
+    tool_label,
+    tool_target,
+    visible_content,
+)
 from .ui import Button as B
 from .ui import Panels, paginate
 
 log = logging.getLogger(__name__)
 
-TOOL_LABELS = {
-    "bash": "执行命令",
-    "powershell": "执行命令",
-    "read": "读取文件",
-    "write": "写入文件",
-    "edit": "编辑文件",
-    "grep": "搜索内容",
-    "find": "查找文件",
-    "ls": "列出目录",
+# 只读探测类工具默认重要度较低（执行失败时会自动提升为重要节点）
+READONLY_TOOLS = {"read", "grep", "find", "ls", "tool_search"}
+BRIDGE_COMMANDS = {
+    "start",
+    "menu",
+    "cancel",
+    "richcheck",
+    "permissions",
+    "grant",
+    "stop",
+    "release",
+    "new",
+    "history",
+    "context",
+    "compact",
+    "nodes",
+}
+COMPACT_REASON_LABELS = {
+    "manual": "手动压缩",
+    "threshold": "达到阈值自动压缩",
+    "overflow": "上下文溢出自动压缩",
 }
 
 
@@ -37,7 +62,8 @@ def stamp(t):
 
 
 def duration(s):
-    return f"{int(s) // 60:02d}:{int(s) % 60:02d}"
+    s = max(0, int(s))
+    return f"{s // 60:02d}:{s % 60:02d}"
 
 
 def model_key(m):
@@ -48,21 +74,37 @@ def model_label(m):
     return " / ".join(filter(None, m)) or "未选择"
 
 
-def tool_target(tool, args):
-    if not isinstance(args, dict):
-        return ""
-    keys = (
-        ("command", "path", "pattern", "query", "url")
-        if tool in ("bash", "powershell")
-        else ("pattern", "path", "query", "command", "url")
-        if tool in ("grep", "find")
-        else ("path", "command", "pattern", "query", "url")
-    )
-    for k in keys:
-        value = args.get(k)
-        if isinstance(value, str) and value.strip():
-            return brief(value, 60)
-    return ""
+def parse_command(text, bot_username=""):
+    """解析已知桥接斜杠命令（兼容 /cmd@botname 参数），未知命令返回 (None, '') 以透传给 Pi。"""
+    if not text.startswith("/"):
+        return None, ""
+    head, _, rest = text.partition(" ")
+    cmd_part = head[1:]
+    if not cmd_part:
+        return None, ""
+    if "@" in cmd_part:
+        name, target = cmd_part.split("@", 1)
+        if bot_username and target.casefold() != bot_username.casefold():
+            return None, ""
+    else:
+        name = cmd_part
+    name = name.casefold()
+    if name not in BRIDGE_COMMANDS:
+        return None, ""
+    return name, rest.strip()
+
+
+def friendly_compact_error(msg):
+    low = msg.lower()
+    if "nothing to compact" in low:
+        return "当前会话内容较少，暂无需压缩。"
+    if "already compacted" in low:
+        return "上下文已处于最新压缩状态，暂无需再次压缩。"
+    if "cancelled" in low or "canceled" in low or "aborted" in low:
+        return "已取消上下文压缩。"
+    if "no model selected" in low:
+        return "尚未选择模型，请先在控制台选择可用模型后再压缩上下文。"
+    return f"上下文压缩未完成：{msg}"
 
 
 @dataclass
@@ -80,15 +122,42 @@ class Run:
     preview: bool = False
     stopping: bool = False
     usage: dict = field(default_factory=dict)
-    nodes: deque = field(default_factory=lambda: deque(maxlen=24))
+    nodes: deque = field(default_factory=lambda: deque(maxlen=60))
+    milestones: list = field(default_factory=list)
+    milestone_index: dict = field(default_factory=dict)
     progress: tuple | None = None
     progress_label: str = "工具进度"
+    sub_progress: tuple | None = None
     expected_tools: set = field(default_factory=set)
     done_tools: set = field(default_factory=set)
+    active_tools: dict = field(default_factory=dict)
+    tool_info: dict = field(default_factory=dict)
     model: str = ""
     public_summary: str = ""
     public_update: str = ""
     summary_rendered: float = 0.0
+    last_rendered: float = 0.0
+    dirty: bool = False
+    context_usage: dict | None = None
+
+    def add_milestone(self, display, *, key=None, important=True):
+        """记录或原地更新一条重要执行节点。"""
+        entry = {"key": key, "important": important, "display": display}
+        if key and key in self.milestone_index:
+            idx = self.milestone_index[key]
+            if 0 <= idx < len(self.milestones):
+                # 一旦被标为高重要度（如出错），保留高重要度标记
+                entry["important"] = important or self.milestones[idx]["important"]
+                self.milestones[idx] = entry
+                return
+        if len(self.milestones) >= 120:
+            self.milestones.pop(0)
+            self.milestone_index = {
+                k: v - 1 for k, v in self.milestone_index.items() if v > 0
+            }
+        self.milestones.append(entry)
+        if key:
+            self.milestone_index[key] = len(self.milestones) - 1
 
 
 class Bridge:
@@ -106,18 +175,29 @@ class Bridge:
         self.pi = None
         self.sid = None
         self.info = {}
+        self.stats = {}
+        self.compacted_estimate = None
+        self.recent_nodes = []
         self.file = None
         self.lease = None
         self.pump = None
         self.timer = None
         self.lock = asyncio.Lock()
         self.run = None
+        self.compacting = False
+        self.compact_id = ""
+        self.compact_card = 0
+        self.compact_start = 0.0
+        self.compact_phase = ""
+        self.compact_instructions = ""
+        self.compact_task = None
         self.input = None
         self.queue = deque()
         self.deferred = {}
         self.simple = state.get("simple", False)
         self.tg.simple = self.simple
         self.bot_id = self.tg.bot_id
+        self.bot_username = ""
         self.active_chat = self.cfg.owner
         self.scope = (self.bot_id, self.active_chat)
         self.next_cleanup = 0.0
@@ -125,9 +205,42 @@ class Bridge:
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
         return await self.ui.show(self.epoch, text, rows, mid, blocks=blocks)
 
+    async def refresh_stats(self):
+        if not self.pi or self.pi.dead:
+            return
+        with suppress(Refused, OSError):
+            stats = await self.pi.ask("get_session_stats")
+            if isinstance(stats, dict):
+                self.stats = stats
+                cu = stats.get("contextUsage")
+                if isinstance(cu, dict) and type(cu.get("tokens")) is int:
+                    self.compacted_estimate = None
+
+    def current_context(self, run=None):
+        usage = None
+        if run and isinstance(run.context_usage, dict):
+            usage = run.context_usage
+        elif isinstance(self.stats, dict):
+            usage = self.stats.get("contextUsage")
+        return context_summary(usage, estimated_after=self.compacted_estimate)
+
+    def _session_nodes(self, limit=18):
+        if self.run:
+            if self.run.milestones:
+                return [m["display"] for m in self.run.milestones[-limit:]]
+            return list(self.run.nodes)[-limit:]
+        if self.file and self.file.exists():
+            with suppress(Refused, OSError, ValueError):
+                saved = inspect(self.project, self.file)
+                if saved.nodes:
+                    return list(saved.nodes)[-limit:]
+        return list(self.recent_nodes)[-limit:]
+
     async def release(self, clean_exit=True):
         if self.run:
             raise Refused("请先停止当前任务，等 Pi 确认后再释放或切换。")
+        if self.compacting:
+            raise Refused("正在压缩上下文，请等待完成或先取消压缩后再释放。")
         if self.pump and self.pump != asyncio.current_task():
             self.pump.cancel()
             with suppress(asyncio.CancelledError):
@@ -148,6 +261,9 @@ class Bridge:
                 self.lease.close()
             self.pi = self.lease = self.file = self.sid = None
             self.info = {}
+            self.stats = {}
+            self.compacted_estimate = None
+            self.recent_nodes = []
             self.epoch += 1
             self.input = None
             self.deferred.clear()
@@ -165,6 +281,8 @@ class Bridge:
             return
         if self.run:
             raise Refused("运行中的任务不允许切换；可以只读查看历史。")
+        if self.compacting:
+            raise Refused("上下文正在压缩中，暂不允许切换会话。")
         if item:
             current = inspect(project, item.file)
             if (current.sid, current.signature) != (item.sid, item.signature):
@@ -194,8 +312,12 @@ class Bridge:
         self.sid = sid
         self.project = project
         self.info = data
+        self.stats = {}
+        self.compacted_estimate = None
+        self.recent_nodes = list(item.nodes[-8:]) if item else []
         self.file = Path(data["sessionFile"])
         self.db.set("project", project.name)
+        await self.refresh_stats()
         self.pump = asyncio.create_task(self.events(pi))
 
     async def ensure(self):
@@ -205,29 +327,279 @@ class Bridge:
             await self.connect(self.project)
 
     async def home(self, mid=None, note=""):
+        if self.pi and not self.pi.dead and not self.run and not self.compacting:
+            with suppress(Refused, OSError):
+                self.info = await self.pi.ask("get_state")
+            await self.refresh_stats()
         model = model_label(model_key(self.info.get("model")))
         name = brief(self.info.get("sessionName") or "新任务", 64)
+        run_state = (
+            "压缩上下文中"
+            if self.compacting
+            else (self.run.phase if self.run else "空闲")
+        )
+        ctx = self.current_context(self.run)
+        auto_compact = self.info.get("autoCompactionEnabled")
+        recent = self._session_nodes(4)
         text = (
             f"Pi 控制台　·　{self.project.name}\n"
-            f"{name}　｜　{self.run.phase if self.run else '空闲'}\n"
+            f"{name}　｜　{run_state}\n"
             f"模型：{model}\n"
             f"推理：{self.info.get('thinkingLevel', '—')}　｜　直接执行（Pi 原生权限）"
         )
+        if ctx:
+            text += f"\n上下文：{ctx['bar']} {ctx['compact_line']}"
+        else:
+            text += "\n上下文：未连接或暂无用量"
+        if recent:
+            text += "\n\n最近关键节点：\n" + "\n".join(recent)
         if self.deferred:
             text += "\n有设置将在下个任务生效。"
         if note:
             text += "\n\n" + note
+        blocks = presentation.home_blocks(
+            project=self.project.name,
+            name=name,
+            run_state=run_state,
+            model=model,
+            thinking=self.info.get("thinkingLevel", "—"),
+            ctx=ctx,
+            auto_compact=auto_compact,
+            deferred=bool(self.deferred),
+            recent_nodes=recent,
+            note=note,
+        )
         return await self.panel(
             text,
             [
                 [B("模型", "models"), B("推理强度", "levels")],
+                [B("上下文用量", "context"), B("压缩上下文", "compact")],
                 [B("历史任务", "history"), B("会话节点", "nodes")],
                 [B("新建任务", "projects"), B("任务改名", "rename")],
                 [B("最近答复", "last"), B("释放给电脑", "release")],
                 [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")],
             ],
             mid,
+            blocks=blocks,
         )
+
+    async def context_view(self, mid=None, note=""):
+        if self.pi and not self.pi.dead:
+            if not self.run and not self.compacting:
+                with suppress(Refused, OSError):
+                    self.info = await self.pi.ask("get_state")
+            await self.refresh_stats()
+        model = model_label(model_key(self.info.get("model")))
+        name = brief(self.info.get("sessionName") or "新任务", 64)
+        ctx = self.current_context(self.run)
+        auto_compact = self.info.get("autoCompactionEnabled")
+        session_tokens = (
+            self.stats.get("tokens")
+            if isinstance(self.stats, dict) and isinstance(self.stats.get("tokens"), dict)
+            else {}
+        )
+        msg_count = (
+            self.stats.get("totalMessages")
+            if isinstance(self.stats, dict)
+            and type(self.stats.get("totalMessages")) is int
+            else self.info.get("messageCount")
+        )
+        auto_label = (
+            "已开启"
+            if auto_compact is True
+            else "已关闭"
+            if auto_compact is False
+            else "未知"
+        )
+        lines = [
+            f"上下文用量　·　{self.project.name}",
+            f"{name}　｜　模型：{model}",
+            (
+                f"当前占用：{ctx['bar']} {ctx['detail_line']}"
+                if ctx
+                else "当前占用：未上报（请先连接并开始对话）"
+            ),
+            f"自动压缩：{auto_label}　｜　会话累计 tokens：{presentation.count(session_tokens, 'total')}",
+            "发送 /compact 或 /compact <保留重点> 可立即压缩上下文。",
+        ]
+        if note:
+            lines.append(note)
+        blocks = presentation.context_panel_blocks(
+            project=self.project.name,
+            name=name,
+            model=model,
+            ctx=ctx,
+            auto_compact=auto_compact,
+            session_tokens=session_tokens,
+            message_count=msg_count if type(msg_count) is int else None,
+            note=note,
+        )
+        rows = [[B("立即压缩上下文", "compact", style="primary"), B("刷新", "context")]]
+        if self.pi and not self.pi.dead and isinstance(auto_compact, bool):
+            rows.append(
+                [
+                    B(
+                        "关闭自动压缩" if auto_compact else "开启自动压缩",
+                        "toggle_auto_compact",
+                        not auto_compact,
+                    )
+                ]
+            )
+        rows.append([B("控制台", "home")])
+        return await self.panel("\n".join(lines), rows, mid, blocks=blocks)
+
+    async def show_compact_card(self):
+        elapsed = duration(time.monotonic() - self.compact_start)
+        ctx = self.current_context()
+        lines = [
+            "🗜 正在压缩上下文",
+            f"项目：{self.project.name}",
+            f"阶段：{self.compact_phase or '正在整理会话并生成摘要'}",
+            f"耗时：{elapsed}",
+        ]
+        if ctx:
+            lines.append(f"当前上下文：{ctx['bar']} {ctx['compact_line']}")
+        if self.compact_instructions:
+            lines.append(f"保留重点：{brief(self.compact_instructions, 80)}")
+        blocks = [
+            presentation.heading("🗜 正在压缩上下文", 3),
+            presentation.para("\n".join(lines[1:])),
+        ]
+        return await self.ui.show(
+            self.epoch,
+            "\n".join(lines),
+            [[B("取消压缩", "abort_compact", style="danger")]],
+            self.compact_card or None,
+            blocks=blocks,
+        )
+
+    async def start_compact(self, instructions=""):
+        if self.run:
+            raise Refused("当前有任务运行中，请先等待完成或发送 /stop 后再压缩上下文。")
+        if self.compacting:
+            raise Refused("上下文正在压缩中，请稍候。")
+        if not self.pi:
+            raise Refused(
+                "当前尚未连接任何会话，请先发消息开始任务或从「历史任务」继续已有会话后再压缩上下文。"
+            )
+        if self.pi.dead:
+            raise Refused("Pi RPC 已断开，请先释放会话并核实状态。")
+        with suppress(Refused, OSError):
+            self.info = await self.pi.ask("get_state")
+        await self.refresh_stats()
+        self.compacting = True
+        self.compact_id = secrets.token_hex(10)
+        self.compact_start = time.monotonic()
+        self.compact_phase = "已提交，等待 Pi 整理上下文"
+        self.compact_instructions = brief(instructions, 300) if instructions else ""
+        try:
+            self.compact_card = await self.show_compact_card()
+        except BaseException:
+            self.compacting = False
+            self.compact_id = ""
+            self.compact_card = 0
+            raise
+        self.db.start(
+            self.compact_id,
+            self.project.name,
+            self.sid,
+            self.compact_card,
+            scope=self.scope,
+        )
+        pi = self.pi
+        self.compact_task = asyncio.create_task(
+            self._run_compact(pi, self.compact_id, self.compact_instructions)
+        )
+
+    async def _run_compact(self, pi, compact_id, instructions):
+        start = self.compact_start
+        err_text = ""
+        result = None
+        try:
+            kwargs = {"customInstructions": instructions} if instructions else {}
+            result = await pi.ask("compact", timeout=180, **kwargs)
+        except asyncio.CancelledError:
+            return
+        except (Refused, OSError) as exc:
+            err_text = friendly_compact_error(str(exc))
+        except Exception as exc:
+            log.warning("压缩上下文异常：%s", type(exc).__name__)
+            err_text = "上下文压缩失败，请核实状态。"
+        async with self.lock:
+            self.compacting = False
+            self.compact_task = None
+            card = self.compact_card
+            self.compact_card = 0
+            self.compact_id = ""
+            if card:
+                self.ui.forget(card)
+            if self.pi is not pi:
+                self.db.end(compact_id, "中断，待核实", cleanup="interrupt")
+                if card:
+                    await self.retire(compact_id, card, "interrupt")
+                return
+            if err_text or not isinstance(result, dict):
+                notice = err_text or "上下文压缩未返回结果。"
+                self.db.end(compact_id, "未压缩", cleanup="delete")
+                try:
+                    await self.tg.card(notice, mid=card or None)
+                except TelegramError:
+                    pass
+                else:
+                    self.db.process_cleared(self.scope, compact_id)
+                return
+            tokens_before = result.get("tokensBefore")
+            tokens_after = result.get("estimatedTokensAfter")
+            if type(tokens_after) is int and tokens_after >= 0:
+                self.compacted_estimate = tokens_after
+            with suppress(Refused, OSError):
+                self.info = await pi.ask("get_state")
+            await self.refresh_stats()
+            ctx = self.current_context()
+            before_s = (
+                compact_tokens(tokens_before)
+                if type(tokens_before) is int
+                else "未知"
+            )
+            after_s = (
+                f"~{compact_tokens(tokens_after)}"
+                if type(tokens_after) is int
+                else "待下轮更新"
+            )
+            self.recent_nodes.append(f"🗜 手动压缩上下文（{before_s} → {after_s}）")
+            self.recent_nodes = self.recent_nodes[-36:]
+            blocks = presentation.compaction_report(
+                project=self.project.name,
+                title=brief(self.info.get("sessionName") or "当前会话", 80),
+                model=model_label(model_key(self.info.get("model"))),
+                tokens_before=tokens_before,
+                tokens_after=tokens_after,
+                elapsed=duration(time.monotonic() - start),
+                ctx=ctx,
+                summary=result.get("summary")
+                if isinstance(result.get("summary"), str)
+                else "",
+                instructions=instructions,
+            )
+            try:
+                await self.tg.send_blocks(blocks)
+            except (TelegramError, ValueError):
+                self.db.end(compact_id, "已压缩，结果投递未确认", cleanup="uncertain")
+                if card:
+                    await self.retire(compact_id, card, "uncertain")
+                return
+            self.db.end(compact_id, "已压缩", cleanup="delete")
+            if card:
+                await self.retire(compact_id, card, "delete")
+
+    async def abort_compact(self):
+        if not self.compacting:
+            raise Refused("当前没有正在进行的上下文压缩。")
+        self.compact_phase = "正在取消压缩..."
+        with suppress(TelegramError):
+            await self.show_compact_card()
+        if self.pi and not self.pi.dead:
+            await self.pi.ask("abort")
 
     async def models(self, page=0, mid=None):
         await self.ensure()
@@ -310,6 +682,7 @@ class Bridge:
             if info.get("thinkingLevel") != level:
                 raise Refused("Pi 未确认推理强度。")
         self.info = info
+        await self.refresh_stats()
 
     async def history(self, q="", page=0, mid=None):
         found = await asyncio.to_thread(
@@ -361,7 +734,7 @@ class Bridge:
             status = "已交接，可继续" if self.db.released(s) else "未确认释放，只读预览"
         return await self.panel(
             f"{s.title}\n{s.project.name} · {stamp(s.modified)} · {status}\n\n"
-            + ("\n".join(s.nodes[-8:]) or "暂无节点"),
+            + ("\n".join(s.nodes[-10:]) or "暂无节点"),
             [
                 [B("继续此任务", "resume", arg, "primary"), B("刷新", "peek", arg)],
                 [B("历史任务", "history")],
@@ -374,6 +747,22 @@ class Bridge:
         if op == "home":
             self.input = None
             return await self.home(mid)
+        if op == "context":
+            return await self.context_view(mid)
+        if op == "compact":
+            return await self.start_compact()
+        if op == "abort_compact":
+            return await self.abort_compact()
+        if op == "toggle_auto_compact":
+            await self.ensure()
+            if self.run or self.compacting:
+                raise Refused("当前有任务或压缩正在运行，请稍后再调整自动压缩。")
+            enabled = bool(arg)
+            await self.pi.ask("set_auto_compaction", enabled=enabled)
+            self.info = await self.pi.ask("get_state")
+            return await self.context_view(
+                mid, "自动压缩已" + ("开启。" if enabled else "关闭。")
+            )
         if op == "history":
             return await self.history(*(arg or ("", 0)), mid=mid)
         if op == "peek":
@@ -421,19 +810,14 @@ class Bridge:
             self.tg.simple = self.simple
             self.db.set("simple", self.simple)
             return await self.home(mid)
-        if op == "nodes":
+        if op in ("nodes", "run_nodes"):
             if arg and (not self.run or self.run.id != arg):
                 raise Refused("该任务已结束。")
-            if self.run:
-                nodes = list(self.run.nodes)
-            elif self.file and self.file.exists():
-                nodes = inspect(self.project, self.file).nodes
-            else:
-                nodes = []
+            nodes = self._session_nodes(24)
             return await self.panel(
-                "会话节点\n" + ("\n".join(nodes[-18:]) or "暂无记录。"),
-                [[B("控制台", "home")]],
-                None if arg else mid,
+                "会话节点\n" + ("\n".join(nodes) or "暂无记录。"),
+                [[B("刷新", "nodes", arg), B("控制台", "home")]],
+                None if op == "run_nodes" else mid,
             )
         if op == "last":
             await self.ensure()
@@ -471,7 +855,7 @@ class Bridge:
                 or author.get("is_bot")
             ):
                 return
-            if self.run and cid != self.active_chat:
+            if (self.run or self.compacting) and cid != self.active_chat:
                 if cb:
                     await self.tg.call(
                         "answerCallbackQuery",
@@ -507,12 +891,16 @@ class Bridge:
             text = (msg.get("text") or "").strip()
             if not text:
                 return
-            if text == "/start":
+            cmd, cmd_arg = parse_command(text, self.bot_username)
+            if cmd == "start":
                 commands = {
-                    "menu": "打开控制台",
+                    "menu": "打开控制台（含上下文用量）",
+                    "context": "查看上下文用量与统计",
+                    "compact": "压缩当前会话上下文",
+                    "nodes": "查看重要会话节点",
                     "history": "找历史任务",
                     "new": "新建任务",
-                    "stop": "停止当前任务",
+                    "stop": "停止当前任务或压缩",
                     "release": "释放给电脑",
                     "richcheck": "验证 Telegram 原生富消息",
                 }
@@ -525,28 +913,40 @@ class Bridge:
                             for k, v in commands.items()
                         ],
                     )
-            if text in ("/start", "/menu", "/cancel"):
+            if cmd in ("start", "menu", "cancel"):
                 self.input = None
                 return await self.home()
-            if text == "/richcheck":
+            if cmd == "context":
+                self.input = None
+                return await self.context_view()
+            if cmd == "compact":
+                self.input = None
+                return await self.start_compact(cmd_arg)
+            if cmd == "nodes":
+                self.input = None
+                return await self.action(B("", "nodes"), None)
+            if cmd == "richcheck":
                 try:
                     verdict = (await self.tg.richcheck()).note
                 except TelegramError as e:
                     verdict = f"自检未确认（Telegram {e.code}）；没有重发测试样本。"
                 return await self.tg.card(verdict)
-            if text in ("/permissions", "/grant") or text.startswith("/grant "):
+            if cmd in ("permissions", "grant"):
                 self.input = None
                 return await self.tg.card(
                     "当前为 Pi 原生权限模式，所有 Agent 可执行的操作均可直接运行，无需单独文件授权。"
                 )
-            if text == "/stop":
+            if cmd == "stop":
+                if self.compacting and not self.run:
+                    return await self.abort_compact()
                 return await self.stop(self.run.id if self.run else None)
-            if text == "/release":
+            if cmd == "release":
                 return await self.action(B("", "release"), None)
-            if text == "/new":
+            if cmd == "new":
                 return await self.action(B("", "projects"), None)
-            if text == "/history" or text.startswith("/history "):
-                return await self.history(text[8:].strip())
+            if cmd == "history":
+                self.input = None
+                return await self.history(cmd_arg)
             if text.startswith(("继续：", "继续:")):
                 self.input = None
                 return await self.history(text[3:].strip())
@@ -561,47 +961,88 @@ class Bridge:
                     return await self.home(note="任务名已更新。")
                 if op == "steer" and self.run and self.run.id == key:
                     await self.pi.ask("steer", message=text)
+                    self.run.add_milestone(f"↪ 纠正方向：{brief(text, 60)}", important=True)
+                    self.run.nodes.append(f"纠正方向：{brief(text, 60)}")
+                    await self.maybe_refresh_run(self.run, force=True)
                     return await self.tg.card(
                         "Pi 已接到纠正方向，将在下一个可介入的节点处理。"
                     )
                 raise Refused("原输入已失效，不会投递到其他任务。")
+            if self.compacting:
+                raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
             if self.run:
                 if self.run.stopping or len(self.queue) >= 5:
                     raise Refused("任务正在停止或等待队列已满。")
                 self.queue.append(text)
+                await self.maybe_refresh_run(self.run)
                 return await self.tg.card(
                     f"排在当前任务之后：第 {len(self.queue)} 条。"
                 )
             await self.start_job(text)
 
-    def status(self, r):
+    def _status_parts(self, r):
         now = time.monotonic()
+        turn_text = f"第 {r.turns} 轮" if r.turns > 0 else "准备中"
+        meta = f"{self.project.name}　·　{turn_text}"
+        if self.queue:
+            meta += f"　·　排队 {len(self.queue)} 条"
         phase = "正在停止" if r.stopping else r.phase
         count = r.usage.get("totalTokens")
         usage = "未上报" if count is None else f"{count:,}"
-        bar = ""
+        stats_line = f"耗时 {duration(now - r.start)}　·　tokens {usage}"
+        ctx = self.current_context(r)
+        if ctx:
+            stats_line += f"　·　上下文 {ctx['compact_line']}"
+        progress_info = None
         if r.progress:
             done, total = r.progress
-            n = done * 8 // total
-            bar = f"　{r.progress_label} {done}/{total} " + ("━" * n + "░" * (8 - n))
-        return f"● {r.title}\n{self.project.name}　·　第 {r.turns} 轮\n{phase}{bar}\n耗时 {duration(now - r.start)}　·　tokens {usage}"
+            if type(done) is int and type(total) is int and total > 0:
+                progress_info = (r.progress_label, done, total, len(r.active_tools))
+        return meta, phase, progress_info, stats_line
+
+    def status(self, r):
+        meta, phase, progress_info, stats_line = self._status_parts(r)
+        lines = [f"● {r.title}", meta, f"阶段：{phase}"]
+        if progress_info:
+            label, done, total, active_count = progress_info
+            bar, pct = progress_bar(done, total, width=10, active=active_count > 0)
+            if bar:
+                suffix = f" {pct}% ({done}/{total})"
+                if active_count > 0 and done < total:
+                    suffix += f" · 进行中 {active_count}"
+                lines.append(f"{label}：{bar}{suffix}")
+        lines.append(stats_line)
+        return "\n".join(lines)
 
     async def show_run(self, r):
-        status = self.status(r)
-        blocks = presentation.working(r.title, status, r.public_summary, list(r.nodes))
-        if r.public_update:
-            blocks.append(presentation.para("Pi 进展：" + r.public_update))
-        fallback = (
-            status
-            + (("\n思考摘要：" + r.public_summary) if r.public_summary else "")
-            + (("\nPi 进展：" + r.public_update) if r.public_update else "")
+        meta, phase, progress_info, stats_line = self._status_parts(r)
+        blocks = presentation.working(
+            r.title,
+            meta,
+            phase,
+            stats_line,
+            progress=progress_info,
+            summary=r.public_summary,
+            public_update=r.public_update,
+            milestones=r.milestones,
         )
+        fallback = self.status(r)
+        if r.public_summary:
+            fallback += "\n思考摘要：" + r.public_summary
+        if r.public_update:
+            fallback += "\nPi 进展：" + r.public_update
+        if r.milestones:
+            fallback += "\n\n重要节点：\n" + "\n".join(
+                m["display"] for m in r.milestones[-6:]
+            )
+        r.last_rendered = time.monotonic()
+        r.dirty = False
         return await self.ui.show(
             self.epoch,
             fallback,
             [
                 [
-                    B("查看节点", "nodes", r.id),
+                    B("查看节点", "run_nodes", r.id),
                     B("纠正方向", "steer", r.id),
                     B("停止", "stop", r.id, "danger"),
                 ]
@@ -609,6 +1050,16 @@ class Bridge:
             r.card or None,
             blocks=blocks,
         )
+
+    async def maybe_refresh_run(self, r, *, force=False):
+        r.dirty = True
+        if not r.card:
+            return
+        now = time.monotonic()
+        if not force and now - r.last_rendered < 0.8:
+            return
+        with suppress(TelegramError):
+            await self.show_run(r)
 
     async def start_job(self, text):
         await self.ensure()
@@ -630,9 +1081,19 @@ class Bridge:
         self.run = r
         try:
             response = await self.pi.ask("prompt", message=text)
-        except (Refused, OSError):
+        except OSError:
             await self.finish("中断，待核实", with_stats=False)
             await self.release(False)
+            raise
+        except Refused:
+            if not self.pi or self.pi.dead:
+                await self.finish("中断，待核实", with_stats=False)
+                await self.release(False)
+            else:
+                self.run = None
+                self.db.end(r.id, "未启动", cleanup="delete")
+                self.ui.forget(r.card)
+                await self.retire(r.id, r.card, "delete")
             raise
         if response.get("disposition") == "handled":
             await self.finish("已处理（未启动模型）")
@@ -642,6 +1103,7 @@ class Bridge:
         if not r or key != r.id:
             raise Refused("没有对应的运行中任务。")
         r.stopping = True
+        r.add_milestone("■ 收到停止请求，等待 Pi 确认", important=True)
         self.queue.clear()
         with suppress(TelegramError):
             await self.show_run(r)
@@ -657,9 +1119,22 @@ class Bridge:
             {"type": "extension_ui_response", "id": rid, "cancelled": True}
         )
 
+    def _sync_tool_progress(self, r):
+        if r.sub_progress:
+            _, done, total = r.sub_progress
+            r.progress = (done, total)
+            r.progress_label = "工具进度"
+        elif r.expected_tools:
+            r.progress = (len(r.done_tools), len(r.expected_tools))
+            r.progress_label = "本轮工具"
+        else:
+            r.progress = None
+
     async def events(self, pi):
         while True:
             e = await pi.events.get()
+            if not isinstance(e, dict):
+                continue
             kind = e.get("type")
             async with self.lock:
                 if self.pi is not pi:
@@ -672,20 +1147,52 @@ class Bridge:
                     if kind == "extension_ui_request":
                         await self.tool(e)
                         continue
+                    if kind == "session_info_changed":
+                        if isinstance(e.get("name"), str):
+                            self.info["sessionName"] = e["name"]
+                        continue
+                    if kind == "thinking_level_changed":
+                        if isinstance(e.get("level"), str):
+                            self.info["thinkingLevel"] = e["level"]
+                        continue
+                    if self.compacting and not self.run:
+                        if kind in ("compaction_start", "auto_compaction_start"):
+                            self.compact_phase = "正在由模型生成上下文摘要"
+                            with suppress(TelegramError):
+                                await self.show_compact_card()
+                        elif kind == "summarization_retry_scheduled":
+                            attempt = e.get("attempt")
+                            max_att = e.get("maxAttempts")
+                            self.compact_phase = (
+                                f"压缩摘要遇到波动，准备第 {attempt}/{max_att} 次重试"
+                                if type(attempt) is int and type(max_att) is int
+                                else "压缩摘要遇到波动，准备重试"
+                            )
+                            with suppress(TelegramError):
+                                await self.show_compact_card()
+                        elif kind == "summarization_retry_attempt_start":
+                            self.compact_phase = "正在重试生成上下文摘要"
+                            with suppress(TelegramError):
+                                await self.show_compact_card()
+                        continue
                     r = self.run
                     if not r:
                         continue
                     if kind == "turn_start":
                         r.turns += 1
-                        r.phase = "生成答复"
+                        r.phase = "等待模型响应"
                         r.draft = ""
                         r.public_summary = ""
                         r.progress = None
+                        r.sub_progress = None
                         r.expected_tools.clear()
                         r.done_tools.clear()
+                        r.active_tools.clear()
                         r.nodes.append(f"第 {r.turns} 轮开始")
+                        await self.maybe_refresh_run(r)
                     elif kind == "thinking_started":
                         r.phase = "模型正在思考"
+                        await self.maybe_refresh_run(r)
                     elif kind == "public_summary":
                         r.public_summary = brief(e.get("text", ""), 800)
                         if (
@@ -695,54 +1202,114 @@ class Bridge:
                             r.summary_rendered = time.monotonic()
                             await self.show_run(r)
                     elif kind == "preview":
-                        r.draft = (r.draft + e.get("text", ""))[:9000]
+                        r.draft = (r.draft + str(e.get("text", "")))[:9000]
                     elif kind in ("tool_execution_start", "tool_execution_end"):
-                        tool = e.get("toolName", "")
-                        label = TOOL_LABELS.get(tool) or brief(tool, 32) or "工具"
-                        target = tool_target(tool, e.get("args"))
-                        r.phase = (
-                            (f"{label} {target}".strip())
-                            if kind.endswith("start")
-                            else label
-                            + ("：失败或被拒绝" if e.get("isError") else "：结束")
-                        )
-                        r.nodes.append(r.phase)
-                        if r.expected_tools:
-                            if (
-                                kind.endswith("end")
-                                and e.get("toolCallId") in r.expected_tools
-                            ):
-                                r.done_tools.add(e["toolCallId"])
-                            r.progress = (len(r.done_tools), len(r.expected_tools))
-                            r.progress_label = "本轮工具"
+                        tool = e.get("toolName") or ""
+                        call_id = e.get("toolCallId") or ""
+                        is_nested = bool(e.get("parentToolCallId"))
+                        if kind.endswith("start"):
+                            desc = tool_desc(tool, e.get("args"))
+                            if call_id:
+                                r.tool_info[call_id] = desc
+                                r.active_tools[call_id] = desc
+                            r.phase = desc
+                            r.nodes.append(desc)
+                            r.add_milestone(
+                                f"⏳ {desc}",
+                                key=call_id or None,
+                                important=tool not in READONLY_TOOLS,
+                            )
+                            if not is_nested:
+                                self._sync_tool_progress(r)
                         else:
-                            r.progress = None
+                            desc = (
+                                r.tool_info.get(call_id)
+                                or tool_desc(tool, e.get("args"))
+                                or tool_label(tool)
+                            )
+                            if call_id:
+                                r.active_tools.pop(call_id, None)
+                                if r.sub_progress and r.sub_progress[0] == call_id:
+                                    r.sub_progress = None
+                            is_err = bool(e.get("isError"))
+                            dur = format_duration_ms(e.get("durationMs"))
+                            suffix = (
+                                f" ({dur} · 失败)"
+                                if dur and is_err
+                                else "（失败）"
+                                if is_err
+                                else f" ({dur})"
+                                if dur
+                                else ""
+                            )
+                            mark = "✗" if is_err else "✓"
+                            r.add_milestone(
+                                f"{mark} {desc}{suffix}",
+                                key=call_id or None,
+                                important=is_err or (tool not in READONLY_TOOLS),
+                            )
+                            r.nodes.append(
+                                f"{tool_label(tool)}：{'失败或被拒绝' if is_err else '结束'}"
+                            )
+                            if (
+                                not is_nested
+                                and call_id
+                                and call_id in r.expected_tools
+                            ):
+                                r.done_tools.add(call_id)
+                            if not is_nested:
+                                if not call_id:
+                                    r.sub_progress = None
+                                self._sync_tool_progress(r)
+                            if r.active_tools:
+                                r.phase = next(reversed(r.active_tools.values()))
+                            else:
+                                r.phase = (
+                                    f"{tool_label(tool)}：失败或被拒绝"
+                                    if is_err
+                                    else "工具已完成，等待模型继续"
+                                )
+                        await self.maybe_refresh_run(r)
                     elif kind == "tool_execution_update":
-                        progress = (e.get("partialResult") or {}).get("details", {})
-                        done = progress.get("completed")
-                        total = progress.get("total")
-                        if (
-                            type(done) is int
-                            and type(total) is int
-                            and 0 <= done <= total
-                            and total > 0
-                        ):
-                            r.progress = (done, total)
-                            r.progress_label = "工具进度"
+                        partial = e.get("partialResult")
+                        details = (
+                            partial.get("details")
+                            if isinstance(partial, dict)
+                            else None
+                        )
+                        if isinstance(details, dict):
+                            done = details.get("completed")
+                            total = details.get("total")
+                            if (
+                                type(done) is int
+                                and type(total) is int
+                                and 0 <= done <= total
+                                and total > 0
+                            ):
+                                r.sub_progress = (
+                                    e.get("toolCallId") or "",
+                                    done,
+                                    total,
+                                )
+                                self._sync_tool_progress(r)
+                                await self.maybe_refresh_run(r)
                     elif kind == "message_end":
-                        m = e.get("message", {})
-                        if m.get("role") == "assistant":
+                        m = e.get("message")
+                        if isinstance(m, dict) and m.get("role") == "assistant":
                             r.error = (
                                 brief(m.get("errorMessage") or "模型返回错误", 200)
                                 if m.get("stopReason") == "error"
                                 else ""
                             )
+                            if r.error:
+                                r.add_milestone(f"⚠ {r.error}", important=True)
                             if m.get("model") and m.get("provider"):
                                 r.model = model_label((m["provider"], m["model"]))
-                            has_tools = isinstance(m.get("content"), list) and any(
+                            content = m.get("content")
+                            has_tools = isinstance(content, list) and any(
                                 isinstance(part, dict)
                                 and part.get("type") == "toolCall"
-                                for part in m["content"]
+                                for part in content
                             )
                             t, commentary = public_texts(m)
                             if commentary:
@@ -752,30 +1319,137 @@ class Bridge:
                                     r.public_update = brief(t, 360)
                                 else:
                                     r.answer = t
-                            if isinstance(m.get("content"), list):
-                                r.expected_tools = {
+                            if isinstance(content, list):
+                                new_tools = {
                                     part["id"]
-                                    for part in m["content"]
+                                    for part in content
                                     if isinstance(part, dict)
                                     and part.get("type") == "toolCall"
+                                    and isinstance(part.get("id"), str)
                                     and part.get("id")
                                 }
-                                r.done_tools.clear()
-                            use = m.get("usage") or {}
-                            for k in (
-                                "input",
-                                "output",
-                                "cacheRead",
-                                "cacheWrite",
-                                "totalTokens",
-                            ):
-                                if type(use.get(k)) is int:
-                                    r.usage[k] = r.usage.get(k, 0) + use[k]
-                    elif kind.startswith(("auto_compaction_", "auto_retry_")):
-                        r.phase = (
-                            "上下文压缩" if "compaction" in kind else "自动重试"
-                        ) + ("开始" if kind.endswith("start") else "结束")
-                        r.nodes.append(r.phase)
+                                if new_tools:
+                                    r.expected_tools = new_tools
+                                    r.done_tools.clear()
+                                    r.sub_progress = None
+                                    self._sync_tool_progress(r)
+                            use = m.get("usage")
+                            if isinstance(use, dict):
+                                msg_total = use.get("totalTokens")
+                                parts_sum = 0
+                                has_parts = False
+                                for k in (
+                                    "input",
+                                    "output",
+                                    "cacheRead",
+                                    "cacheWrite",
+                                ):
+                                    if type(use.get(k)) is int:
+                                        r.usage[k] = r.usage.get(k, 0) + use[k]
+                                        parts_sum += use[k]
+                                        has_parts = True
+                                if type(msg_total) is int:
+                                    r.usage["totalTokens"] = (
+                                        r.usage.get("totalTokens", 0) + msg_total
+                                    )
+                                elif has_parts:
+                                    msg_total = parts_sum
+                                    r.usage["totalTokens"] = (
+                                        r.usage.get("totalTokens", 0) + parts_sum
+                                    )
+                                # 实时更新运行中的上下文占用估算
+                                if (
+                                    type(msg_total) is int
+                                    and msg_total > 0
+                                    and m.get("stopReason") not in ("error", "aborted")
+                                ):
+                                    self.compacted_estimate = None
+                                    model_info = self.info.get("model")
+                                    window = (
+                                        model_info.get("contextWindow")
+                                        if isinstance(model_info, dict)
+                                        else None
+                                    )
+                                    if type(window) is int and window > 0:
+                                        r.context_usage = {
+                                            "tokens": msg_total,
+                                            "contextWindow": window,
+                                            "percent": msg_total * 100.0 / window,
+                                        }
+                            await self.maybe_refresh_run(r)
+                    elif kind in (
+                        "compaction_start",
+                        "compaction_end",
+                        "auto_compaction_start",
+                        "auto_compaction_end",
+                    ):
+                        reason = COMPACT_REASON_LABELS.get(
+                            e.get("reason", ""), "自动压缩上下文"
+                        )
+                        if kind.endswith("start"):
+                            r.phase = f"正在{reason}"
+                            r.nodes.append(r.phase)
+                            r.add_milestone(
+                                f"⏳ {reason}", key="compaction", important=True
+                            )
+                        else:
+                            res = e.get("result") if isinstance(e.get("result"), dict) else {}
+                            err = e.get("errorMessage")
+                            if err:
+                                desc = f"⚠ {reason}失败：{brief(err, 80)}"
+                            elif e.get("aborted"):
+                                desc = f"■ {reason}已取消"
+                            else:
+                                before = res.get("tokensBefore")
+                                after = res.get("estimatedTokensAfter")
+                                if type(before) is int and type(after) is int:
+                                    desc = f"🗜 {reason}完成（{compact_tokens(before)} → ~{compact_tokens(after)}）"
+                                    self.compacted_estimate = after
+                                    model_info = self.info.get("model")
+                                    window = (
+                                        model_info.get("contextWindow")
+                                        if isinstance(model_info, dict)
+                                        else None
+                                    )
+                                    if type(window) is int and window > 0:
+                                        r.context_usage = {
+                                            "tokens": None,
+                                            "contextWindow": window,
+                                            "percent": None,
+                                        }
+                                elif type(before) is int:
+                                    desc = f"🗜 {reason}完成（压缩前 {compact_tokens(before)}）"
+                                else:
+                                    desc = f"🗜 {reason}完成"
+                            r.phase = desc
+                            r.nodes.append(desc)
+                            r.add_milestone(desc, key="compaction", important=True)
+                        await self.maybe_refresh_run(r, force=True)
+                    elif kind in ("auto_retry_start", "auto_retry_end"):
+                        if kind.endswith("start"):
+                            attempt = e.get("attempt")
+                            max_att = e.get("maxAttempts")
+                            detail = (
+                                f"（第 {attempt}/{max_att} 次）"
+                                if type(attempt) is int and type(max_att) is int
+                                else ""
+                            )
+                            r.phase = f"自动重试中{detail}"
+                            r.nodes.append(r.phase)
+                            r.add_milestone(
+                                f"↻ 自动重试{detail}", key="retry", important=True
+                            )
+                        else:
+                            ok = bool(e.get("success"))
+                            desc = "✓ 自动重试成功" if ok else "✗ 自动重试失败"
+                            r.phase = desc
+                            r.nodes.append(desc)
+                            r.add_milestone(desc, key="retry", important=True)
+                        await self.maybe_refresh_run(r, force=True)
+                    elif kind == "summarization_retry_scheduled":
+                        r.phase = "上下文摘要重试中"
+                        r.add_milestone("↻ 上下文摘要遇到波动，准备重试", important=True)
+                        await self.maybe_refresh_run(r)
                     elif kind == "agent_settled":
                         status = (
                             "已停止"
@@ -787,6 +1461,10 @@ class Bridge:
                         await self.finish(status)
                 except (TelegramError, Refused, OSError) as exc:
                     log.warning("事件处理失败：%s", type(exc).__name__)
+                    if kind == "disconnected":
+                        return
+                except Exception as exc:
+                    log.exception("事件 %s 处理出现未预期异常：%s", kind, exc)
                     if kind == "disconnected":
                         return
 
@@ -803,9 +1481,26 @@ class Bridge:
         stats = {}
         if with_stats and self.pi and not self.pi.dead:
             with suppress(Refused, OSError):
-                stats = await self.pi.ask("get_session_stats")
+                self.info = await self.pi.ask("get_state")
+            await self.refresh_stats()
+            stats = self.stats if isinstance(self.stats, dict) else {}
         if status != "已完成":
             self.queue.clear()
+        # 收尾尚未收到结束事件的工具节点，避免正式报告里遗留“进行中”图标
+        for item in r.milestones:
+            disp = item.get("display", "")
+            if disp.startswith("⏳ "):
+                body = disp[2:]
+                if status == "已停止":
+                    item["display"] = f"■ {body}（已中止）"
+                elif status == "已完成":
+                    item["display"] = f"• {body}"
+                else:
+                    item["display"] = f"⚠ {body}（未确认结束）"
+        if r.milestones:
+            self.recent_nodes.extend(m["display"] for m in r.milestones)
+            self.recent_nodes = self.recent_nodes[-36:]
+        ctx = self.current_context(r if not stats.get("contextUsage") else None)
         blocks = presentation.report(
             status=status,
             title=r.title,
@@ -817,7 +1512,9 @@ class Bridge:
             elapsed=duration(time.monotonic() - r.start),
             waited="00:00",
             usage=r.usage,
-            session=stats.get("tokens") or {},
+            session=stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {},
+            milestones=r.milestones,
+            ctx=ctx,
         )
         try:
             await self.tg.send_blocks(blocks)
@@ -845,50 +1542,77 @@ class Bridge:
             self.db.process_cleared(self.scope, run)
 
     async def sweep_process_cards(self):
-        active = self.run.id if self.run else ""
+        active = self.run.id if self.run else self.compact_id
         for run, mid, mode in self.db.process_cleanup(self.scope, active):
             await self.retire(run, mid, mode)
         self.next_cleanup = time.monotonic() + 60
 
     async def tick(self):
         while True:
-            await asyncio.sleep(3)
-            async with self.lock:
-                if time.monotonic() >= self.next_cleanup:
-                    await self.sweep_process_cards()
-                r = self.run
-                if not r:
-                    continue
-                with suppress(TelegramError):
-                    await self.show_run(r)
-                if (
-                    r.preview
-                    and not self.simple
-                    and r.draft
-                    and r.draft != r.last_draft
-                ):
-                    complete = r.draft.rpartition("\n")[0]
-                    if complete:
-                        try:
-                            await self.tg.call(
-                                "sendRichMessageDraft",
-                                chat_id=self.active_chat,
-                                draft_id=r.card,
-                                rich_message=payload(
-                                    [presentation.para(clean(complete)[:3000])],
-                                    draft=True,
-                                ),
-                            )
-                        except TelegramError:
-                            r.preview = False
-                    r.last_draft = r.draft
+            await asyncio.sleep(2)
+            try:
+                async with self.lock:
+                    if time.monotonic() >= self.next_cleanup:
+                        await self.sweep_process_cards()
+                    if self.compacting and self.compact_card:
+                        with suppress(TelegramError):
+                            await self.show_compact_card()
+                        continue
+                    r = self.run
+                    if not r:
+                        continue
+                    if r.dirty or time.monotonic() - r.last_rendered >= 2.5:
+                        with suppress(TelegramError):
+                            await self.show_run(r)
+                    if (
+                        r.preview
+                        and not self.simple
+                        and r.draft
+                        and r.draft != r.last_draft
+                    ):
+                        complete = r.draft.rpartition("\n")[0]
+                        if complete:
+                            try:
+                                await self.tg.call(
+                                    "sendRichMessageDraft",
+                                    chat_id=self.active_chat,
+                                    draft_id=r.card,
+                                    rich_message=payload(
+                                        [presentation.para(clean(complete)[:3000])],
+                                        draft=True,
+                                    ),
+                                )
+                            except TelegramError:
+                                r.preview = False
+                        r.last_draft = r.draft
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("定时刷新循环异常：%s", type(exc).__name__)
 
     async def shutdown(self):
         if self.timer:
             self.timer.cancel()
             with suppress(asyncio.CancelledError):
                 await self.timer
+        if self.compact_task and not self.compact_task.done():
+            self.compact_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.compact_task
         async with self.lock:
+            self.compacting = False
+            if self.compact_card:
+                card = self.compact_card
+                cid = self.compact_id
+                self.compact_card = 0
+                self.compact_id = ""
+                self.ui.forget(card)
+                if cid:
+                    self.db.end(cid, "中断，待核实", cleanup="interrupt")
+                    await self.retire(cid, card, "interrupt")
+                else:
+                    with suppress(TelegramError):
+                        await self.tg.clear_process(card, "interrupt")
             interrupted = self.run is not None
             if interrupted:
                 r = self.run
@@ -915,6 +1639,7 @@ class Bridge:
         with self.db.lease("bridge-service"):
             me = await self.tg.call("getMe")
             self.bot_id = me["id"]
+            self.bot_username = me.get("username") or ""
             self.scope = (self.bot_id, self.active_chat)
             if me["id"] in self.cfg.allowlist:
                 raise Refused(

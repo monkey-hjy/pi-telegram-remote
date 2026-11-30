@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Project, Refused
-from .text import brief, visible_content
+from .text import brief, compact_tokens, tool_desc, visible_content
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ def inspect(project, file):
         name = ""
         first = ""
         nodes = {}
+        tool_calls = {}
         leaf = None
         while line := f.readline(8 * 1024 * 1024 + 1):
             if len(line) > 8 * 1024 * 1024:
@@ -67,19 +68,54 @@ def inspect(project, file):
             if kind == "session_info" and isinstance(e.get("name"), str):
                 name = brief(e["name"], 90)
             if kind == "message":
-                m = e.get("message", {})
+                m = e.get("message")
+                if not isinstance(m, dict):
+                    m = {}
                 role = m.get("role")
                 kind = {"user": "你", "assistant": "Pi", "toolResult": "工具"}.get(
                     role, ""
                 )
+                if role == "assistant" and isinstance(m.get("content"), list):
+                    for part in m["content"]:
+                        if (
+                            isinstance(part, dict)
+                            and part.get("type") == "toolCall"
+                            and isinstance(part.get("id"), str)
+                        ):
+                            tool_calls[part["id"]] = (
+                                part.get("name") or "",
+                                part.get("arguments")
+                                if isinstance(part.get("arguments"), dict)
+                                else None,
+                            )
                 if kind == "工具":
-                    text = brief(m.get("toolName", "工具结果"), 65)
+                    call_id = m.get("toolCallId")
+                    call = tool_calls.get(call_id) if isinstance(call_id, str) else None
+                    tname = (call[0] if call else "") or m.get("toolName") or ""
+                    targs = call[1] if call else None
+                    mark = "✗" if m.get("isError") else "✓"
+                    text = f"{mark} {tool_desc(tname, targs)}"
                 elif kind:
                     text = brief(visible_content(m), 100)
                 if kind == "你" and not first:
                     first = text
-            elif kind in ("compaction", "branch_summary"):
-                text = "上下文压缩" if kind == "compaction" else "分支摘要"
+            elif kind == "compaction":
+                kind = "压缩"
+                before = e.get("tokensBefore")
+                text = (
+                    f"上下文压缩（压缩前 {compact_tokens(before)} tokens）"
+                    if type(before) is int and before > 0
+                    else "上下文压缩"
+                )
+            elif kind == "branch_summary":
+                kind = "摘要"
+                text = "分支摘要"
+            elif kind == "model_change":
+                provider = e.get("provider")
+                model_id = e.get("modelId")
+                if isinstance(provider, str) and isinstance(model_id, str) and provider and model_id:
+                    kind = "模型"
+                    text = brief(f"切换为 {provider} / {model_id}", 80)
             children = nodes.get(e.get("parentId"))
             if children:
                 children[3] += 1
@@ -96,7 +132,7 @@ def inspect(project, file):
         if text:
             if not last and kind in ("你", "Pi"):
                 last = text
-            if len(chain) < 24:
+            if len(chain) < 36:
                 chain.append(f"{kind}：{text}" + ("（分支点）" if n > 1 else ""))
         leaf = parent
     return Saved(

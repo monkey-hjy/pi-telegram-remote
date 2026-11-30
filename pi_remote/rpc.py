@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import time
 import uuid
@@ -10,6 +11,8 @@ from pathlib import Path
 
 from .config import Refused
 from .text import brief
+
+log = logging.getLogger(__name__)
 
 EXT = Path(__file__).with_name("tools.ts").resolve()
 REQUIRED_FLAGS = [
@@ -19,6 +22,31 @@ REQUIRED_FLAGS = [
     "--session-dir",
     "--append-system-prompt",
 ]
+STREAM_EVENTS = {
+    "tool_execution_update",
+}
+IMPORTANT_EVENTS = {
+    "agent_start",
+    "agent_end",
+    "agent_settled",
+    "turn_start",
+    "turn_end",
+    "message_end",
+    "tool_execution_start",
+    "tool_execution_end",
+    "extension_ui_request",
+    "auto_retry_start",
+    "auto_retry_end",
+    "auto_compaction_start",
+    "auto_compaction_end",
+    "compaction_start",
+    "compaction_end",
+    "summarization_retry_scheduled",
+    "summarization_retry_attempt_start",
+    "summarization_retry_finished",
+    "session_info_changed",
+    "thinking_level_changed",
+}
 
 
 class Pi:
@@ -85,7 +113,16 @@ class Pi:
     async def _read(self):
         try:
             while line := await self.proc.stdout.readline():
-                r = json.loads(line)
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    # 忽略第三方扩展或子进程偶发写入 stdout 的非 JSON 行，避免误判 RPC 断连
+                    log.debug("忽略非 JSON RPC 输出行")
+                    continue
+                if not isinstance(r, dict):
+                    continue
                 typ = r.get("type")
                 if typ == "response":
                     f = self.pending.get(r.get("id"))
@@ -112,35 +149,33 @@ class Pi:
                 ):
                     text = r.get("statusText")
                     if isinstance(text, str) and self.events.qsize() < 64:
-                        self.events.put_nowait(
-                            {"type": "public_summary", "text": brief(text, 800)}
-                        )
+                        with contextlib.suppress(asyncio.QueueFull):
+                            self.events.put_nowait(
+                                {"type": "public_summary", "text": brief(text, 800)}
+                            )
                 elif typ == "message_update":
-                    d = r.get("assistantMessageEvent", {})
-                    if d.get("type") == "thinking_start" and self.events.qsize() < 64:
-                        self.events.put_nowait({"type": "thinking_started"})
-                    if d.get("type") == "text_delta" and self.events.qsize() < 64:
-                        self.events.put_nowait(
-                            {"type": "preview", "text": str(d.get("delta", ""))[:3000]}
-                        )
-                elif typ in {
-                    "agent_start",
-                    "agent_end",
-                    "agent_settled",
-                    "turn_start",
-                    "message_end",
-                    "tool_execution_start",
-                    "tool_execution_update",
-                    "tool_execution_end",
-                    "extension_ui_request",
-                    "auto_retry_start",
-                    "auto_retry_end",
-                    "auto_compaction_start",
-                    "auto_compaction_end",
-                }:
+                    d = r.get("assistantMessageEvent")
+                    if isinstance(d, dict):
+                        if d.get("type") == "thinking_start" and self.events.qsize() < 64:
+                            with contextlib.suppress(asyncio.QueueFull):
+                                self.events.put_nowait({"type": "thinking_started"})
+                        if d.get("type") == "text_delta" and self.events.qsize() < 64:
+                            with contextlib.suppress(asyncio.QueueFull):
+                                self.events.put_nowait(
+                                    {
+                                        "type": "preview",
+                                        "text": str(d.get("delta", ""))[:3000],
+                                    }
+                                )
+                elif typ in STREAM_EVENTS:
+                    if self.events.qsize() < 128:
+                        r["_received"] = time.monotonic()
+                        with contextlib.suppress(asyncio.QueueFull):
+                            self.events.put_nowait(r)
+                elif typ in IMPORTANT_EVENTS:
                     r["_received"] = time.monotonic()
-                    self.events.put_nowait(r)
-        except (OSError, ValueError, AttributeError, asyncio.QueueFull):
+                    await self.events.put(r)
+        except (OSError, AttributeError):
             pass
         finally:
             self.dead = True
@@ -150,8 +185,10 @@ class Pi:
                 if f and not f.done():
                     f.set_exception(Refused("Pi RPC 已断开；未确认的操作不会重试。"))
             if self.events.full():
-                self.events.get_nowait()
-            self.events.put_nowait({"type": "disconnected"})
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    self.events.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                self.events.put_nowait({"type": "disconnected"})
 
     async def send(self, d):
         if self.dead or not self.proc:
@@ -159,13 +196,13 @@ class Pi:
         self.proc.stdin.write(json.dumps(d, ensure_ascii=False).encode() + b"\n")
         await self.proc.stdin.drain()
 
-    async def ask(self, kind, **args):
+    async def ask(self, kind, *, timeout=12, **args):
         key = uuid.uuid4().hex
         f = asyncio.get_running_loop().create_future()
         self.pending[key] = f
         try:
             await self.send({"id": key, "type": kind, **args})
-            return await asyncio.wait_for(f, 12)
+            return await asyncio.wait_for(f, timeout)
         except TimeoutError:
             raise Refused("Pi 请求超时；请核实状态，不自动重试。") from None
         finally:

@@ -89,6 +89,10 @@ class Telegram:
                 raise
 
     async def _text_card(self, text, keyboard=None, mid=None):
+        text = clean(text)
+        chunks = list(split_units(text, 3980))
+        if len(chunks) > 1:
+            text = chunks[0] + "\n…"
         payload = {
             "chat_id": self.owner,
             "text": text,
@@ -102,7 +106,7 @@ class Telegram:
         try:
             r = await self.call("editMessageText" if mid else "sendMessage", **payload)
         except TelegramError as e:
-            if mid and e.code == 400 and "not modified" in str(e):
+            if mid and e.code == 400 and "not modified" in str(e).lower():
                 return mid
             raise
         if (
@@ -165,10 +169,12 @@ class Telegram:
                     "message_id"
                 ]
             except TelegramError as e:
-                if mid is not None and e.code == 400 and "not modified" in str(e):
+                if mid is not None and e.code == 400 and "not modified" in str(e).lower():
                     return mid
                 if e.code not in (400, 404):
                     raise
+            except ValueError:
+                pass
         return await self._text_card(text, keyboard, mid)
 
     async def send_blocks(self, blocks, *, simple=False):
@@ -209,7 +215,7 @@ class Telegram:
                     return
                 raise TelegramError(0, "删除未确认")
             except TelegramError as e:
-                if e.code == 400 and "not found" in str(e):
+                if e.code == 400 and "not found" in str(e).lower():
                     return
                 # An edit is safe even after an ambiguous delete. No new message is created.
             notice = "任务已结束，临时过程已收起。"
@@ -222,7 +228,7 @@ class Telegram:
         try:
             await self.card(notice, mid=mid)
         except TelegramError as e:
-            if not (e.code == 400 and "not found" in str(e)):
+            if not (e.code == 400 and "not found" in str(e).lower()):
                 raise
 
     async def richcheck(self) -> ProbeResult:

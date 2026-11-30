@@ -166,7 +166,12 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    _, errors = await asyncio.wait_for(desktop.communicate(), 12)
+                    try:
+                        _, errors = await asyncio.wait_for(desktop.communicate(), 12)
+                    except TimeoutError:
+                        desktop.kill()
+                        await desktop.wait()
+                        raise
                     self.assertEqual(desktop.returncode, 0, errors.decode()[-500:])
                     self.assertEqual(len(server.requests), 1)
                     original = next(p.sessions.glob("*.jsonl"))
@@ -206,6 +211,9 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                         tool_names,
                     )
                     self.assertIn("'type': 'table'", str(tg.messages))
+                    report_visible = tg.visible(tg.counter)
+                    self.assertIn("写入文件 sample.txt", report_visible)
+                    self.assertIn("64k", report_visible)
 
                     # 释放并再次接手同一原会话，确认上下文完整延续
                     original = bot.file
@@ -213,6 +221,7 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     await bot.update(message("/release"))
                     saved = inspect(p, original)
                     self.assertTrue(db.released(saved))
+                    self.assertIn("写入文件 sample.txt", "\n".join(saved.nodes))
                     await bot.update(message("继续：昨日配置"))
                     history = tg.counter
                     await bot.update(click(tg.button(history, "昨日配置排查"), history))
@@ -247,6 +256,21 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(server.source.exists())
                     self.assertEqual(server.destination.read_text(), "verified")
                     self.assertIn("moved_ok", str(server.requests[-1]["messages"][-1]))
+                    self.assertIn("执行命令", tg.visible(tg.counter))
+
+                    # 真实 Pi 上下文用量面板与 /compact 协议端到端验证
+                    await bot.update(message("/context"))
+                    self.assertIn("64,000", tg.visible(tg.counter))
+                    await bot.update(message("/compact 保留日志迁移结论"))
+                    await until(
+                        lambda: not bot.compacting and not db.process_cleanup(bot.scope),
+                        12,
+                    )
+                    compact_notice = tg.visible(tg.counter)
+                    self.assertTrue(
+                        "上下文已压缩" in compact_notice or "暂无需压缩" in compact_notice,
+                        compact_notice,
+                    )
             finally:
                 await bot.shutdown()
                 db.db.close()

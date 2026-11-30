@@ -99,6 +99,8 @@ class FakePi:
         self.dead = False
         self.calls = []
         self.responses = {}
+        self.context_usage = None
+        self.compact_handler = None
 
     async def start(self, cfg, p, sid, file, lease):
         self.file = file or save(p, sid, "初始化", "")
@@ -107,11 +109,12 @@ class FakePi:
             "sessionFile": str(self.file),
             "model": {"provider": "demo", "id": "alpha"},
             "thinkingLevel": "off",
+            "autoCompactionEnabled": True,
             "messageCount": 0,
         }
         return self.state.copy()
 
-    async def ask(self, kind, **args):
+    async def ask(self, kind, *, timeout=12, **args):
         self.calls.append((kind, args))
         if kind == "get_state":
             return self.state.copy()
@@ -135,8 +138,28 @@ class FakePi:
             self.state["thinkingLevel"] = "off"
         if kind == "set_thinking_level":
             self.state["thinkingLevel"] = args["level"]
+        if kind == "set_auto_compaction":
+            self.state["autoCompactionEnabled"] = bool(args["enabled"])
         if kind == "get_session_stats":
-            return {"tokens": {"total": 99}}
+            stats = {"tokens": {"total": 99, "input": 60, "output": 39}, "totalMessages": 4}
+            if self.context_usage is not None:
+                stats["contextUsage"] = dict(self.context_usage)
+            return stats
+        if kind == "compact":
+            if self.compact_handler:
+                return await self.compact_handler(timeout=timeout, **args)
+            if self.context_usage is not None:
+                self.context_usage = {
+                    "tokens": None,
+                    "contextWindow": self.context_usage["contextWindow"],
+                    "percent": None,
+                }
+            return {
+                "summary": "已汇总当前会话核心改动与待办事项。",
+                "firstKeptEntryId": "u1",
+                "tokensBefore": 82000,
+                "estimatedTokensAfter": 14500,
+            }
         if kind == "get_messages":
             return {"messages": []}
         if kind == "prompt":
