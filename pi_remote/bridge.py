@@ -23,8 +23,10 @@ from .text import (
     format_duration_ms,
     progress_bar,
     public_texts,
+    short_title,
     tool_desc,
     tool_label,
+    tool_short_label,
     tool_target,
     visible_content,
 )
@@ -131,7 +133,9 @@ class Run:
     expected_tools: set = field(default_factory=set)
     done_tools: set = field(default_factory=set)
     active_tools: dict = field(default_factory=dict)
+    active_tool_meta: dict = field(default_factory=dict)
     tool_info: dict = field(default_factory=dict)
+    tool_meta: dict = field(default_factory=dict)
     model: str = ""
     public_summary: str = ""
     public_update: str = ""
@@ -140,9 +144,31 @@ class Run:
     dirty: bool = False
     context_usage: dict | None = None
 
-    def add_milestone(self, display, *, key=None, important=True):
-        """记录或原地更新一条重要执行节点。"""
-        entry = {"key": key, "important": important, "display": display}
+    def add_milestone(
+        self,
+        display,
+        *,
+        key=None,
+        important=True,
+        readonly=False,
+        status="info",
+        tool="",
+        action="",
+        target="",
+        duration_ms=None,
+    ):
+        """记录或原地更新一条结构化执行节点，供卡片按重要度与只读策略智能排版。"""
+        entry = {
+            "key": key,
+            "important": important,
+            "readonly": readonly,
+            "status": status,
+            "tool": tool,
+            "action": action,
+            "target": target,
+            "duration_ms": duration_ms,
+            "display": display,
+        }
         if key and key in self.milestone_index:
             idx = self.milestone_index[key]
             if 0 <= idx < len(self.milestones):
@@ -224,10 +250,17 @@ class Bridge:
             usage = self.stats.get("contextUsage")
         return context_summary(usage, estimated_after=self.compacted_estimate)
 
-    def _session_nodes(self, limit=18):
+    def _session_nodes(self, limit=18, *, key_only=False):
         if self.run:
             if self.run.milestones:
-                return [m["display"] for m in self.run.milestones[-limit:]]
+                source = (
+                    presentation.select_key_milestones(
+                        self.run.milestones, limit=limit
+                    )
+                    if key_only
+                    else self.run.milestones[-limit:]
+                )
+                return [m["display"] for m in source]
             return list(self.run.nodes)[-limit:]
         if self.file and self.file.exists():
             with suppress(Refused, OSError, ValueError):
@@ -340,12 +373,12 @@ class Bridge:
         )
         ctx = self.current_context(self.run)
         auto_compact = self.info.get("autoCompactionEnabled")
-        recent = self._session_nodes(4)
+        recent = self._session_nodes(4, key_only=True)
         text = (
-            f"Pi 控制台　·　{self.project.name}\n"
-            f"{name}　｜　{run_state}\n"
+            f"Pi 控制台 · {self.project.name}\n"
+            f"{short_title(name, 26)} · {run_state}\n"
             f"模型：{model}\n"
-            f"推理：{self.info.get('thinkingLevel', '—')}　｜　直接执行（Pi 原生权限）"
+            f"推理：{self.info.get('thinkingLevel', '—')} · 直接执行（Pi 原生权限）"
         )
         if ctx:
             text += f"\n上下文：{ctx['bar']} {ctx['compact_line']}"
@@ -412,14 +445,14 @@ class Bridge:
             else "未知"
         )
         lines = [
-            f"上下文用量　·　{self.project.name}",
-            f"{name}　｜　模型：{model}",
+            f"上下文用量 · {self.project.name}",
+            f"{short_title(name, 26)} · 模型：{model}",
             (
                 f"当前占用：{ctx['bar']} {ctx['detail_line']}"
                 if ctx
                 else "当前占用：未上报（请先连接并开始对话）"
             ),
-            f"自动压缩：{auto_label}　｜　会话累计 tokens：{presentation.count(session_tokens, 'total')}",
+            f"自动压缩：{auto_label} · 会话累计 tokens：{presentation.count(session_tokens, 'total')}",
             "发送 /compact 或 /compact <保留重点> 可立即压缩上下文。",
         ]
         if note:
@@ -461,10 +494,15 @@ class Bridge:
             lines.append(f"当前上下文：{ctx['bar']} {ctx['compact_line']}")
         if self.compact_instructions:
             lines.append(f"保留重点：{brief(self.compact_instructions, 80)}")
-        blocks = [
-            presentation.heading("🗜 正在压缩上下文", 3),
-            presentation.para("\n".join(lines[1:])),
-        ]
+        blocks = presentation.compact_card_blocks(
+            project=self.project.name,
+            phase=self.compact_phase or "正在整理会话并生成摘要",
+            elapsed=elapsed,
+            ctx=ctx,
+            instructions=brief(self.compact_instructions, 80)
+            if self.compact_instructions
+            else "",
+        )
         return await self.ui.show(
             self.epoch,
             "\n".join(lines),
@@ -814,10 +852,16 @@ class Bridge:
             if arg and (not self.run or self.run.id != arg):
                 raise Refused("该任务已结束。")
             nodes = self._session_nodes(24)
+            name = brief(self.info.get("sessionName") or "当前会话", 64)
             return await self.panel(
                 "会话节点\n" + ("\n".join(nodes) or "暂无记录。"),
                 [[B("刷新", "nodes", arg), B("控制台", "home")]],
                 None if op == "run_nodes" else mid,
+                blocks=presentation.nodes_panel_blocks(
+                    project=self.project.name,
+                    name=name,
+                    nodes=nodes,
+                ),
             )
         if op == "last":
             await self.ensure()
@@ -983,16 +1027,19 @@ class Bridge:
     def _status_parts(self, r):
         now = time.monotonic()
         turn_text = f"第 {r.turns} 轮" if r.turns > 0 else "准备中"
-        meta = f"{self.project.name}　·　{turn_text}"
+        elapsed = duration(now - r.start)
+        meta_parts = [self.project.name, turn_text, f"已用 {elapsed}"]
         if self.queue:
-            meta += f"　·　排队 {len(self.queue)} 条"
+            meta_parts.append(f"排队 {len(self.queue)} 条")
+        meta = " · ".join(meta_parts)
         phase = "正在停止" if r.stopping else r.phase
         count = r.usage.get("totalTokens")
-        usage = "未上报" if count is None else f"{count:,}"
-        stats_line = f"耗时 {duration(now - r.start)}　·　tokens {usage}"
+        usage = "未上报" if count is None else f"{compact_tokens(count)} tokens"
+        stats_parts = [f"用量 {usage}"]
         ctx = self.current_context(r)
         if ctx:
-            stats_line += f"　·　上下文 {ctx['compact_line']}"
+            stats_parts.append(f"上下文 {ctx['compact_line']}")
+        stats_line = " · ".join(stats_parts)
         progress_info = None
         if r.progress:
             done, total = r.progress
@@ -1002,20 +1049,24 @@ class Bridge:
 
     def status(self, r):
         meta, phase, progress_info, stats_line = self._status_parts(r)
-        lines = [f"● {r.title}", meta, f"阶段：{phase}"]
+        lines = [f"● {short_title(r.title, 24)}", meta, f"阶段：{phase}"]
         if progress_info:
             label, done, total, active_count = progress_info
             bar, pct = progress_bar(done, total, width=10, active=active_count > 0)
             if bar:
                 suffix = f" {pct}% ({done}/{total})"
-                if active_count > 0 and done < total:
-                    suffix += f" · 进行中 {active_count}"
+                if active_count > 1 and done < total:
+                    suffix += f" · 并行 {active_count}"
                 lines.append(f"{label}：{bar}{suffix}")
         lines.append(stats_line)
         return "\n".join(lines)
 
     async def show_run(self, r):
         meta, phase, progress_info, stats_line = self._status_parts(r)
+        active_tool = None
+        if r.active_tool_meta:
+            _, act_label, act_target = next(reversed(r.active_tool_meta.values()))
+            active_tool = (act_label, act_target)
         blocks = presentation.working(
             r.title,
             meta,
@@ -1025,15 +1076,21 @@ class Bridge:
             summary=r.public_summary,
             public_update=r.public_update,
             milestones=r.milestones,
+            stopping=r.stopping,
+            active_tool=active_tool,
+            active_keys=tuple(r.active_tools.keys()),
         )
         fallback = self.status(r)
         if r.public_summary:
             fallback += "\n思考摘要：" + r.public_summary
         if r.public_update:
             fallback += "\nPi 进展：" + r.public_update
-        if r.milestones:
-            fallback += "\n\n重要节点：\n" + "\n".join(
-                m["display"] for m in r.milestones[-6:]
+        key_fallback = presentation.select_key_milestones(
+            r.milestones, limit=4, exclude_keys=tuple(r.active_tools.keys())
+        )
+        if key_fallback:
+            fallback += "\n\n最近关键动态：\n" + "\n".join(
+                m["display"] for m in key_fallback
             )
         r.last_rendered = time.monotonic()
         r.dirty = False
@@ -1188,6 +1245,7 @@ class Bridge:
                         r.expected_tools.clear()
                         r.done_tools.clear()
                         r.active_tools.clear()
+                        r.active_tool_meta.clear()
                         r.nodes.append(f"第 {r.turns} 轮开始")
                         await self.maybe_refresh_run(r)
                     elif kind == "thinking_started":
@@ -1207,21 +1265,42 @@ class Bridge:
                         tool = e.get("toolName") or ""
                         call_id = e.get("toolCallId") or ""
                         is_nested = bool(e.get("parentToolCallId"))
+                        is_readonly = tool in READONLY_TOOLS
                         if kind.endswith("start"):
                             desc = tool_desc(tool, e.get("args"))
+                            act = tool_short_label(tool)
+                            target = tool_target(tool, e.get("args"))
                             if call_id:
                                 r.tool_info[call_id] = desc
+                                r.tool_meta[call_id] = (tool, act, target)
                                 r.active_tools[call_id] = desc
+                                r.active_tool_meta[call_id] = (tool, act, target)
                             r.phase = desc
                             r.nodes.append(desc)
                             r.add_milestone(
-                                f"⏳ {desc}",
+                                f"● {desc}",
                                 key=call_id or None,
-                                important=tool not in READONLY_TOOLS,
+                                important=not is_readonly,
+                                readonly=is_readonly,
+                                status="running",
+                                tool=tool,
+                                action=act,
+                                target=target,
                             )
                             if not is_nested:
                                 self._sync_tool_progress(r)
                         else:
+                            saved_meta = r.tool_meta.get(call_id)
+                            act = (
+                                saved_meta[1]
+                                if saved_meta
+                                else tool_short_label(tool)
+                            )
+                            target = (
+                                saved_meta[2]
+                                if saved_meta
+                                else tool_target(tool, e.get("args"))
+                            )
                             desc = (
                                 r.tool_info.get(call_id)
                                 or tool_desc(tool, e.get("args"))
@@ -1229,10 +1308,12 @@ class Bridge:
                             )
                             if call_id:
                                 r.active_tools.pop(call_id, None)
+                                r.active_tool_meta.pop(call_id, None)
                                 if r.sub_progress and r.sub_progress[0] == call_id:
                                     r.sub_progress = None
                             is_err = bool(e.get("isError"))
-                            dur = format_duration_ms(e.get("durationMs"))
+                            dur_ms = e.get("durationMs")
+                            dur = format_duration_ms(dur_ms)
                             suffix = (
                                 f" ({dur} · 失败)"
                                 if dur and is_err
@@ -1242,11 +1323,19 @@ class Bridge:
                                 if dur
                                 else ""
                             )
-                            mark = "✗" if is_err else "✓"
+                            mark = "✕" if is_err else "✓"
                             r.add_milestone(
                                 f"{mark} {desc}{suffix}",
                                 key=call_id or None,
-                                important=is_err or (tool not in READONLY_TOOLS),
+                                important=is_err or (not is_readonly),
+                                readonly=is_readonly,
+                                status="error" if is_err else "ok",
+                                tool=tool,
+                                action=act,
+                                target=target,
+                                duration_ms=dur_ms
+                                if type(dur_ms) in (int, float)
+                                else None,
                             )
                             r.nodes.append(
                                 f"{tool_label(tool)}：{'失败或被拒绝' if is_err else '结束'}"
@@ -1489,16 +1578,25 @@ class Bridge:
         # 收尾尚未收到结束事件的工具节点，避免正式报告里遗留“进行中”图标
         for item in r.milestones:
             disp = item.get("display", "")
-            if disp.startswith("⏳ "):
-                body = disp[2:]
+            is_pending = item.get("status") == "running" or disp.startswith(("⏳ ", "● "))
+            if is_pending:
+                body = disp[2:] if disp.startswith(("⏳ ", "● ")) else disp
                 if status == "已停止":
                     item["display"] = f"■ {body}（已中止）"
+                    item["status"] = "info"
+                    item["action"] = ""
                 elif status == "已完成":
                     item["display"] = f"• {body}"
+                    item["status"] = "info"
+                    item["action"] = ""
                 else:
                     item["display"] = f"⚠ {body}（未确认结束）"
+                    item["status"] = "info"
+                    item["action"] = ""
         if r.milestones:
-            self.recent_nodes.extend(m["display"] for m in r.milestones)
+            key_recent = presentation.select_key_milestones(r.milestones, limit=36)
+            picked = key_recent or r.milestones[-6:]
+            self.recent_nodes.extend(m["display"] for m in picked)
             self.recent_nodes = self.recent_nodes[-36:]
         ctx = self.current_context(r if not stats.get("contextUsage") else None)
         blocks = presentation.report(

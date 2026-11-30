@@ -8,25 +8,31 @@ from pathlib import Path
 
 from pi_remote.bridge import Bridge, parse_command
 from pi_remote.config import Refused
-from pi_remote.rich import payload
+from pi_remote.rich import payload, plain
 from pi_remote.rpc import Pi
 from pi_remote.sessions import inspect
 from pi_remote.state import State
-from pi_remote.text import context_summary, progress_bar
+from pi_remote.text import (
+    context_summary,
+    extract_common_dir,
+    progress_bar,
+    short_title,
+    strip_dir_prefix,
+)
 from tests.support import FakePi, FakeTelegram, click, config, message, save, until
 
 
 class ProgressAndFormatting(unittest.TestCase):
     def test_progress_bar_accuracy_and_block_alignment(self):
         self.assertEqual(progress_bar(0, 0), ("", 0))
-        self.assertEqual(progress_bar(0, 1, active=True), ("▓░░░░░░░░░", 0))
-        self.assertEqual(progress_bar(1, 10), ("█░░░░░░░░░", 10))
-        self.assertEqual(progress_bar(9, 10), ("█████████░", 90))
-        self.assertEqual(progress_bar(1, 2, active=True), ("█████▓░░░░", 50))
-        self.assertEqual(progress_bar(2, 2, active=True), ("██████████", 100))
+        self.assertEqual(progress_bar(0, 1, active=True), ("╸─────────", 0))
+        self.assertEqual(progress_bar(1, 10), ("━─────────", 10))
+        self.assertEqual(progress_bar(9, 10), ("━━━━━━━━━─", 90))
+        self.assertEqual(progress_bar(1, 2, active=True), ("━━━━━╸────", 50))
+        self.assertEqual(progress_bar(2, 2, active=True), ("━━━━━━━━━━", 100))
         # 非 0 但四舍五入不足 1 格时至少 1 格；未满时最多 9 格
-        self.assertEqual(progress_bar(1, 100), ("█░░░░░░░░░", 1))
-        self.assertEqual(progress_bar(99, 100), ("█████████░", 99))
+        self.assertEqual(progress_bar(1, 100), ("━─────────", 1))
+        self.assertEqual(progress_bar(99, 100), ("━━━━━━━━━─", 99))
         for bar, _ in (
             progress_bar(0, 3, active=True),
             progress_bar(1, 3, active=True),
@@ -34,9 +40,39 @@ class ProgressAndFormatting(unittest.TestCase):
         ):
             self.assertEqual(len(bar), 10)
 
+    def test_short_title_and_common_dir_prefix_helpers(self):
+        self.assertEqual(short_title("排查测试并修复", 24), "排查测试并修复")
+        long_prompt = "根据 web_file 的 md 文档，你检查一下现在这个项目待完成的工作。我感觉页面打不开"
+        cut = short_title(long_prompt, 24)
+        self.assertTrue(cut.endswith("…"))
+        self.assertLessEqual(len(cut), 24)
+        self.assertEqual(cut, "根据 web_file 的 md 文档…")
+        self.assertEqual(short_title("a" * 40, 12), "a" * 11 + "…")
+
+        prefix = extract_common_dir(
+            [
+                "hotcontent-factory/TODO.md",
+                "hotcontent-factory/docs/api/workbench.md",
+                "hotcontent-factory/app/api/v1/auth.py",
+            ]
+        )
+        self.assertEqual(prefix, "hotcontent-factory/")
+        self.assertEqual(
+            strip_dir_prefix("hotcontent-factory/TODO.md", prefix), "TODO.md"
+        )
+        self.assertEqual(
+            strip_dir_prefix(
+                "cd hotcontent-factory && bash deploy/upgrade-console.sh plan",
+                prefix,
+                is_cmd=True,
+            ),
+            "bash deploy/upgrade-console.sh plan",
+        )
+        self.assertEqual(extract_common_dir(["only-one/a.py"]), "")
+
     def test_context_summary_normal_high_and_post_compaction(self):
         normal = context_summary({"tokens": 42000, "contextWindow": 200000, "percent": 21.0})
-        self.assertEqual(normal["bar"], "██░░░░░░░░")
+        self.assertEqual(normal["bar"], "━━────────")
         self.assertFalse(normal["high"])
         self.assertIn("21%", normal["compact_line"])
         self.assertIn("42k/200k", normal["compact_line"])
@@ -137,21 +173,25 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
             pi.events.put_nowait(ev)
 
         await until(lambda: r.progress == (1, 2) and "python3 -m unittest" in r.phase)
-        # 并发工具 t1 结束时，阶段切换到仍在运行的 t2，且进度条独立成行
+        # 并发工具 t1 结束时，阶段切换到仍在运行的 t2，且细线进度条独立成行
         status_lines = self.b.status(r).splitlines()
         self.assertTrue(any("阶段：执行命令 python3 -m unittest" in x for x in status_lines))
-        self.assertTrue(any("本轮工具：█████▓░░░░ 50% (1/2) · 进行中 1" in x for x in status_lines))
+        self.assertTrue(any("本轮工具：━━━━━╸──── 50% (1/2)" in x for x in status_lines))
         # 运行中 message_end 实时推算上下文占用（51k / 100k = 51%）
         self.assertTrue(any("上下文 51% (51k/100k)" in x for x in status_lines))
-        # 运行卡中直接可见重要节点且使用等宽 code 进度条
+        # 方案 A 运行卡：单行短标题、footer 元信息、细线 code 进度条、顶部动作与关键动态去重
         await self.b.show_run(r)
         live_blocks = self.tg.messages[r.card]["rich_message"]["blocks"]
         payload(live_blocks)
         live_visible = self.tg.visible(r.card)
-        self.assertIn("重要节点", live_visible)
-        self.assertIn("✓ 编辑文件 pi_remote/bridge.py (0.3s)", live_visible)
-        self.assertIn("⏳ 执行命令 python3 -m unittest", live_visible)
-        self.assertIn("█████▓░░░░", str(live_blocks))
+        self.assertEqual(live_blocks[0]["type"], "heading")
+        self.assertEqual(live_blocks[0]["size"], 4)
+        self.assertEqual(live_blocks[1]["type"], "footer")
+        self.assertEqual(live_blocks[-1]["type"], "footer")
+        self.assertIn("最近关键动态", live_visible)
+        self.assertIn("✓ 编辑 pi_remote/bridge.py", live_visible)
+        self.assertIn("▸ 正在运行 python3 -m unittest", live_visible)
+        self.assertIn("━━━━━╸────", str(live_blocks))
         # 运行卡上点击「查看节点」发新消息，在新消息上点「刷新」原地更新而非再发新消息
         await self.tap(r.card, "查看节点")
         nodes_mid = self.tg.counter
@@ -197,12 +237,13 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         # 临时卡已删，但关键节点永久保留在完成报告中
         self.assertNotIn(r.card, self.tg.messages)
         self.assertIn("重要节点（共 3 步）", report_text)
-        self.assertIn("✓ 编辑文件 pi_remote/bridge.py (0.3s)", report_text)
-        self.assertIn("✗ 执行命令 python3 -m unittest (1.4s · 失败)", report_text)
+        self.assertIn("✓ 编辑 pi_remote/bridge.py", report_text)
+        self.assertIn("✕ 运行 python3 -m unittest · 1.4s · 失败", report_text)
         self.assertIn("🗜 达到阈值自动压缩完成（82k → ~18k）", report_text)
-        # 高上下文占用的显示与压缩提示
+        # 高上下文占用的显示与引用块压缩提示
         self.assertIn("82%", report_text)
         self.assertIn("/compact", report_text)
+        self.assertTrue(any(b["type"] == "blockquote" for b in report_blocks))
 
     async def test_context_display_and_compact_command_with_custom_instructions(self):
         # 未连接会话时发 /compact 给出清晰拒绝提示，不创建空会话
@@ -524,4 +565,151 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         await self.b.update(message("/stop"))
         await until(lambda: not self.b.compacting)
         self.assertIn("已取消上下文压缩", self.tg.visible(self.tg.counter))
+
+    async def test_plan_a_card_folds_readonly_keeps_failures_merges_edits_and_dedups_active(
+        self,
+    ):
+        long_prompt = (
+            "根据 web_file 的 md 文档，你检查一下现在这个项目待完成的工作。"
+            "我打开这个页面根本无法使用，为什么直接弹出配置页"
+        )
+        await self.b.update(message(long_prompt))
+        r = self.b.run
+        pi = self.b.pi
+        pi.state["model"]["contextWindow"] = 1_000_000
+
+        events = [
+            {"type": "turn_start"},
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "工作台入口已经改好，正在做最终回归并核对台账。",
+                        },
+                        *({"type": "toolCall", "id": f"c{i}"} for i in range(1, 7)),
+                    ],
+                    "usage": {"totalTokens": 1_615_350},
+                },
+            },
+            # 2 次相邻极快编辑，共享 hotcontent-factory/ 目录
+            {
+                "type": "tool_execution_start",
+                "toolName": "edit",
+                "toolCallId": "c1",
+                "args": {"path": "hotcontent-factory/TODO.md"},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "edit",
+                "toolCallId": "c1",
+                "isError": False,
+                "durationMs": 20,
+            },
+            {
+                "type": "tool_execution_start",
+                "toolName": "edit",
+                "toolCallId": "c2",
+                "args": {"path": "hotcontent-factory/docs/api/workbench.md"},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "edit",
+                "toolCallId": "c2",
+                "isError": False,
+                "durationMs": 30,
+            },
+            # 1 次耗时 4.1s 的命令
+            {
+                "type": "tool_execution_start",
+                "toolName": "bash",
+                "toolCallId": "c3",
+                "args": {
+                    "command": "cd hotcontent-factory && bash deploy/upgrade-console.sh plan"
+                },
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "bash",
+                "toolCallId": "c3",
+                "isError": False,
+                "durationMs": 4100,
+            },
+            # 1 次成功的只读（应折叠）+ 1 次失败的只读（必须保留在常驻区）
+            {
+                "type": "tool_execution_start",
+                "toolName": "read",
+                "toolCallId": "c4",
+                "args": {"path": "hotcontent-factory/frontend/tests/orders.mjs"},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "read",
+                "toolCallId": "c4",
+                "isError": False,
+                "durationMs": 10,
+            },
+            {
+                "type": "tool_execution_start",
+                "toolName": "read",
+                "toolCallId": "c5",
+                "args": {"path": "hotcontent-factory/app/api/v1/auth.py"},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolName": "read",
+                "toolCallId": "c5",
+                "isError": True,
+                "durationMs": 15,
+            },
+            # 1 次仍在运行中的命令（应在顶部展示，且不重复出现在最近关键动态）
+            {
+                "type": "tool_execution_start",
+                "toolName": "bash",
+                "toolCallId": "c6",
+                "args": {
+                    "command": "cd hotcontent-factory && export LD_LIBRARY_PATH=/tmp/hcf-con"
+                },
+            },
+        ]
+        for ev in events:
+            pi.events.put_nowait(ev)
+
+        await until(lambda: r.progress == (5, 6) and "LD_LIBRARY_PATH" in r.phase)
+        await self.b.show_run(r)
+
+        blocks = self.tg.messages[r.card]["rich_message"]["blocks"]
+        payload(blocks)
+
+        # 单行精简标题
+        self.assertEqual(blocks[0]["type"], "heading")
+        self.assertTrue(blocks[0]["text"].startswith("🟢 进行中 · 根据 web_file 的 md 文档…"))
+        # Pi 进展放入原生 blockquote
+        quotes = [b for b in blocks if b["type"] == "blockquote"]
+        self.assertEqual(len(quotes), 1)
+        self.assertIn("工作台入口已经改好", plain(quotes[0]))
+        # 细线进度条 83% (5/6) + 缩写 tokens 1.62M
+        non_details_text = "\n".join(plain(b) for b in blocks if b["type"] != "details")
+        self.assertIn("━━━━━━━━╸─ 83% (5/6)", non_details_text)
+        self.assertIn("1.62M tokens", non_details_text)
+        # 公共目录前缀上提，连续编辑合并，慢耗时保留，0.0s 噪音消失
+        self.assertIn("最近关键动态 (hotcontent-factory/)", non_details_text)
+        self.assertIn("✓ 编辑 TODO.md、docs/api/workbench.md", non_details_text)
+        self.assertIn("✓ 运行 bash deploy/upgrade-console.sh plan · 4.1s", non_details_text)
+        self.assertNotIn("0.0s", non_details_text)
+        # 只读成功被折叠，但只读失败保留在常驻动态；当前运行命令不重复出现
+        self.assertNotIn("frontend/tests/orders.mjs", non_details_text)
+        self.assertIn("✕ 读取 app/api/v1/auth.py · 失败", non_details_text)
+        self.assertEqual(non_details_text.count("LD_LIBRARY_PATH"), 1)
+        # 折叠区包含全部 6 条节点
+        details_blocks = [b for b in blocks if b["type"] == "details"]
+        self.assertEqual(len(details_blocks), 1)
+        self.assertIn("查看全部 6 条节点", plain(details_blocks[0]))
+        self.assertIn("orders.mjs", plain(details_blocks[0]))
+
 

@@ -23,6 +23,74 @@ def brief(text, n=90):
     return " ".join(clean(text).split())[:n]
 
 
+_TITLE_BREAKS = "。！？；，、,.!? "
+
+
+def short_title(text, limit=24):
+    """将长提示词或会话名净化为单行精简标题，优先按语义停顿处截断并附省略号。"""
+    s = " ".join(clean(text).split())
+    if not s or len(s) <= limit:
+        return s
+    cut = limit - 1
+    floor = max(6, limit // 2)
+    for idx in range(cut, floor - 1, -1):
+        if s[idx] in _TITLE_BREAKS:
+            cut = idx
+            break
+    head = s[:cut].rstrip("。！？；，、,.!?：:-—· ")
+    if not head:
+        head = s[: limit - 1].rstrip()
+    return head if head.endswith("…") else head + "…"
+
+
+def short_target(text, limit=46):
+    """精简单行路径或命令片段，超出长度时附省略号而非硬截断。"""
+    s = " ".join(clean(text).split())
+    if len(s) <= limit:
+        return s
+    return s[: max(1, limit - 1)].rstrip() + "…"
+
+
+def extract_common_dir(paths):
+    """从一组相对路径中提取共享目录前缀（至少 2 条命中才提取），减少重复刷屏。"""
+    dir_parts = []
+    for raw in paths:
+        if not isinstance(raw, str):
+            continue
+        p = raw.strip().lstrip("./")
+        if not p or " " in p or "/" not in p or p.startswith("/"):
+            continue
+        parts = [seg for seg in p.split("/")[:-1] if seg]
+        if parts:
+            dir_parts.append(parts)
+    if len(dir_parts) < 2:
+        return ""
+    common = []
+    for segs in zip(*dir_parts):
+        if len(set(segs)) == 1:
+            common.append(segs[0])
+        else:
+            break
+    return ("/".join(common) + "/") if common else ""
+
+
+def strip_dir_prefix(target, prefix, *, is_cmd=False):
+    """去掉已上提至小标题的公共目录前缀或命令行中的 `cd <dir> && ` 前缀。"""
+    text = clean(target).strip()
+    if not prefix or not text:
+        return text
+    bare = prefix.rstrip("/")
+    if is_cmd:
+        cd_pat = re.compile(
+            rf"^cd\s+[\"']?(?:\./)?{re.escape(bare)}/?[\"']?\s*(?:&&|;)\s*"
+        )
+        return cd_pat.sub("", text, count=1)
+    norm = text[2:] if text.startswith("./") else text
+    if norm.startswith(prefix) and len(norm) > len(prefix):
+        return norm[len(prefix) :]
+    return text
+
+
 def public_texts(msg):
     """Return (final text, user-visible commentary); never interpret hidden thinking or signatures as text."""
     content = msg.get("content", [])
@@ -73,8 +141,27 @@ TOOL_LABELS = {
 }
 
 
+TOOL_SHORT_LABELS = {
+    "bash": "运行",
+    "powershell": "运行",
+    "read": "读取",
+    "write": "写入",
+    "edit": "编辑",
+    "grep": "搜索",
+    "find": "查找",
+    "ls": "列目录",
+    "web_search": "搜网",
+    "fetch": "抓取",
+    "tool_search": "检索",
+}
+
+
 def tool_label(tool):
     return TOOL_LABELS.get(tool) or brief(tool or "", 32) or "工具"
+
+
+def tool_short_label(tool):
+    return TOOL_SHORT_LABELS.get(tool) or brief(tool or "", 20) or "工具"
 
 
 def tool_target(tool, args):
@@ -125,7 +212,7 @@ def compact_tokens(value):
 
 
 def progress_bar(done, total, *, width=10, active=False):
-    """生成等宽块状进度条与百分比，仅在存在明确总数时使用。"""
+    """生成轻盈等宽细线进度条与百分比，仅在存在明确总数时使用。"""
     if type(total) is not int or total <= 0 or type(done) is not int:
         return "", 0
     clamped = max(0, min(done, total))
@@ -137,7 +224,7 @@ def progress_bar(done, total, *, width=10, active=False):
         filled = width - 1
     in_flight = 1 if (active and clamped < total and filled < width) else 0
     rest = width - filled - in_flight
-    return ("█" * filled) + ("▓" * in_flight) + ("░" * rest), pct
+    return ("━" * filled) + ("╸" * in_flight) + ("─" * rest), pct
 
 
 def context_summary(usage, *, estimated_after=None, width=10):
@@ -158,7 +245,7 @@ def context_summary(usage, *, estimated_after=None, width=10):
         else:
             win_text = compact_tokens(window)
             return {
-                "bar": "░" * width,
+                "bar": "─" * width,
                 "percent": None,
                 "percent_text": "待更新",
                 "tokens": None,

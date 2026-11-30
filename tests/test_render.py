@@ -78,6 +78,36 @@ class Rendering(unittest.IsolatedAsyncioTestCase):
         mid = await t.card("fallback")
         self.assertEqual(t.messages[mid]["text"], "fallback")
 
+    def test_blockquote_footer_and_italic_native_validation(self):
+        from pi_remote.rich import footprint, payload
+
+        blocks = [
+            {"type": "heading", "size": 4, "text": "🟢 进行中 · 检查入口"},
+            {"type": "footer", "text": "workspace · 第 2 轮 · 已用 00:34"},
+            {
+                "type": "blockquote",
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "text": [
+                            {"type": "bold", "text": "Pi 进展"},
+                            "\n",
+                            {"type": "italic", "text": "正在回归验证"},
+                        ],
+                    }
+                ],
+                "credit": "Pi",
+            },
+        ]
+        built = payload(blocks)
+        self.assertEqual(len(built["blocks"]), 3)
+        self.assertIn("正在回归验证", plain(blocks[2]))
+        self.assertIn("Pi", plain(blocks[2]))
+        self.assertGreater(footprint(blocks[2])[0], 0)
+        self.assertEqual(footprint(blocks[2])[1], 2)
+        with self.assertRaises(ValueError):
+            payload([{"type": "blockquote", "blocks": []}])
+
     def test_long_cjk_and_emoji_reports_stay_in_native_limits(self):
         from pi_remote.rich import batches, footprint, payload
 

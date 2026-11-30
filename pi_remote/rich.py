@@ -186,6 +186,10 @@ def plain(block):
         return (
             flat(block["summary"]) + "\n" + "\n".join(plain(b) for b in block["blocks"])
         )
+    if block["type"] == "blockquote":
+        body = "\n".join(plain(b) for b in block["blocks"])
+        credit = flat(block["credit"]) if "credit" in block else ""
+        return f"{body}\n— {credit}" if credit else body
     return flat(block["text"])
 
 
@@ -201,6 +205,10 @@ def footprint(block):
         return len(flat(block["summary"]).encode()) + sum(
             t for t, _ in children
         ), 1 + sum(c for _, c in children)
+    if kind == "blockquote":
+        children = [footprint(b) for b in block["blocks"]]
+        credit = len(flat(block["credit"]).encode()) if "credit" in block else 0
+        return credit + sum(t for t, _ in children), 1 + sum(c for _, c in children)
     return len(flat(block.get("text", "")).encode()), 1
 
 
@@ -237,7 +245,7 @@ def payload(blocks, *, draft=False):
             return
         check(
             isinstance(value, dict)
-            and value.get("type") in ("bold", "code")
+            and value.get("type") in ("bold", "code", "italic")
             and "text" in value
         )
         text(value["text"], depth + 1)
@@ -250,6 +258,12 @@ def payload(blocks, *, draft=False):
             check(isinstance(b.get("blocks"), list) and b["blocks"])
             for child in b["blocks"]:
                 block(child, depth + 1)
+        elif k == "blockquote":
+            check(isinstance(b.get("blocks"), list) and b["blocks"])
+            for child in b["blocks"]:
+                block(child, depth + 1)
+            if "credit" in b:
+                text(b["credit"], depth + 1)
         elif k == "table":
             rows = b.get("cells")
             check(isinstance(rows, list) and bool(rows))
@@ -265,7 +279,10 @@ def payload(blocks, *, draft=False):
         elif k == "divider":
             return
         else:
-            check(k in ("paragraph", "heading", "pre") or (draft and k == "thinking"))
+            check(
+                k in ("paragraph", "heading", "pre", "footer")
+                or (draft and k == "thinking")
+            )
             if k == "heading":
                 check(type(b.get("size")) is int and 1 <= b["size"] <= 6)
             if "language" in b:
