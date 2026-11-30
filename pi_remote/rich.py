@@ -20,17 +20,63 @@ def split_units(s, n):
         yield "".join(chunk)
 
 
+_INLINE_RE = re.compile(
+    r"\*\*([^*\n]+)\*\*|`([^`\n]+)`|(?<![\w*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\w*])"
+)
+_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+
+
 def inline(s):
+    s = _LINK_RE.sub(r"\1（\2）", s)
     out = []
     start = 0
-    for m in re.finditer(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", s):
+    for m in _INLINE_RE.finditer(s):
         if m.start() > start:
             out.append(s[start : m.start()])
-        out.append({"type": "bold" if m[1] else "code", "text": m[1] or m[2]})
+        kind = "bold" if m[1] else "code" if m[2] else "italic"
+        out.append({"type": kind, "text": m[1] or m[2] or m[3]})
         start = m.end()
     if start < len(s):
         out.append(s[start:])
     return out if len(out) > 1 else out[0] if out else ""
+
+
+def _parts(value):
+    return value if isinstance(value, list) else [value] if value else []
+
+
+_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(?:\[([ xX])\]\s+)?(.+)$")
+_ORDERED_RE = re.compile(r"^(\s*)(\d{1,3})[.)、]\s+(.+)$")
+_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_RULE_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+
+
+def _list_item(line):
+    """把 Markdown 列表行转换为带圆点/序号的富文本片段；非列表行返回 None。"""
+    if m := _BULLET_RE.match(line):
+        nested = len(m[1].expandtabs(4)) >= 2
+        mark = {" ": "☐ ", "x": "☑ ", "X": "☑ "}.get(m[2]) or ("◦ " if nested else "• ")
+        return [("    " if nested else "") + mark, *_parts(inline(m[3]))], len(m[3])
+    if m := _ORDERED_RE.match(line):
+        nested = len(m[1].expandtabs(4)) >= 2
+        lead = ["    "] if nested else []
+        return [*lead, {"type": "bold", "text": f"{m[2]}."}, " ", *_parts(inline(m[3]))], len(m[3])
+    return None
+
+
+def _list_blocks(items):
+    """把连续列表项合并为段落块，超长时按条目切分。"""
+    group, size = [], 0
+    for parts, cost in items:
+        if group and size + cost > 6000:
+            yield {"type": "paragraph", "text": group}
+            group, size = [], 0
+        if group:
+            group.append("\n")
+        group.extend(parts)
+        size += cost
+    if group:
+        yield {"type": "paragraph", "text": group}
 
 
 def cells(line):
@@ -156,8 +202,29 @@ def rich_blocks(text):
                 }
         elif m := re.match(r"^(#{1,6})\s+(.+)$", line):
             yield from flush()
-            for part in split_units(m[2], 7000):
-                yield {"type": "heading", "size": len(m[1]), "text": inline(part)}
+            # 手机端阅读：Markdown 一二级标题降级，避免答复标题比卡片标题更大
+            size = min(6, len(m[1]) + 2)
+            for part in split_units(m[2].strip().strip("#").strip() or m[2], 7000):
+                yield {"type": "heading", "size": size, "text": inline(part)}
+        elif _RULE_RE.fullmatch(s):
+            yield from flush()
+            yield {"type": "divider"}
+        elif _QUOTE_RE.match(line):
+            yield from flush()
+            quoted = [_QUOTE_RE.match(line)[1]]
+            while i < len(lines) and _QUOTE_RE.match(lines[i]):
+                quoted.append(_QUOTE_RE.match(lines[i])[1])
+                i += 1
+            inner = list(rich_blocks("\n".join(quoted)))
+            if inner:
+                yield {"type": "blockquote", "blocks": inner}
+        elif item := _list_item(line):
+            yield from flush()
+            items = [item]
+            while i < len(lines) and (nxt := _list_item(lines[i])):
+                items.append(nxt)
+                i += 1
+            yield from _list_blocks(items)
         elif not s:
             yield from flush()
         else:

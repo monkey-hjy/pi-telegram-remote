@@ -181,12 +181,17 @@ def _format_milestone_parts(items, *, heading_label, prefix=""):
     """把关键节点列表渲染为带行内 code 高亮与公共前缀精简的富文本片段。"""
     if not items:
         return []
-    parts = [bold(heading_label)]
-    if prefix:
-        parts.append(clean(f" ({prefix})"))
+    parts = []
+    if heading_label:
+        parts.append(bold(heading_label))
+        if prefix:
+            parts.append(clean(f" ({prefix})"))
+    elif prefix:
+        parts.extend(["目录 ", code(prefix)])
     groups = _group_milestones(items)
     for group in groups:
-        parts.append("\n")
+        if parts:
+            parts.append("\n")
         if group["kind"] == "merged":
             action = clean(group["action"])
             seen = []
@@ -271,10 +276,15 @@ def _build_milestones_blocks(
 
     if key_items:
         prefix = _extract_milestone_prefix(key_items)
-        parts = _format_milestone_parts(
-            key_items, heading_label=title_label, prefix=prefix
-        )
-        blocks.append(rich_para(parts))
+        if live:
+            parts = _format_milestone_parts(
+                key_items, heading_label=title_label, prefix=prefix
+            )
+            blocks.append(rich_para(parts))
+        else:
+            # 完成报告：重要节点默认折叠，点击后展开
+            parts = _format_milestone_parts(key_items, heading_label="", prefix=prefix)
+            blocks.append(details(f"📌 {title_label}", [rich_para(parts)]))
 
     if has_folded:
         if live:
@@ -285,7 +295,7 @@ def _build_milestones_blocks(
             else:
                 summary_label = f"查看全部 {total_count} 条节点"
         else:
-            summary_label = f"展开全部 {total_count} 条执行记录"
+            summary_label = f"🗂 展开全部 {total_count} 条执行记录"
         blocks.append(details(summary_label, [para("\n".join(all_lines))]))
     return blocks
 
