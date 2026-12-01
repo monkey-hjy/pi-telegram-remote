@@ -134,11 +134,16 @@ def rich_blocks(text):
                 i += 1
             if i < len(lines):
                 i += 1
+            copyable = fence[2].lower() == "copy"
             for j, part in enumerate(split_units("\n".join(data), 7000)):
                 pre = {"type": "pre", "text": part}
-                if fence[2]:
+                if copyable:
+                    pre["language"] = "text"
+                elif fence[2]:
                     pre["language"] = fence[2]
-                if len(data) > 12 or (fence[2] in ("log", "text") and len(part) > 1000):
+                if not copyable and (
+                    len(data) > 12 or (fence[2] in ("log", "text") and len(part) > 1000)
+                ):
                     yield {
                         "type": "details",
                         "summary": f"展开代码或日志 · 第 {j + 1} 段",

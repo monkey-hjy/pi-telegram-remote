@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .backend import MOBILE_INSTRUCTIONS
 from .config import Refused
 from .text import brief
 
@@ -74,9 +75,7 @@ class Pi:
             str(EXT),
             *config.pi_extra_args,
             "--append-system-prompt",
-            "You are working through a Telegram remote interface. Use your configured Pi tools directly to complete requests. Never report running a command, test, or change that has not actually completed. "
-            "Your final reply is read on a phone: start with a one-line conclusion, then use short sections (### headings), bullet or numbered lists, **bold** for key points, and `code` for paths and commands. "
-            "Keep each paragraph to 1-3 sentences and separate blocks with blank lines; avoid dense walls of text.",
+            MOBILE_INSTRUCTIONS,
             "--session-dir",
             str(project.sessions),
             *(["--session", str(file)] if file else ["--session-id", sid]),

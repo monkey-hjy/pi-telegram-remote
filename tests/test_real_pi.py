@@ -212,7 +212,7 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertIn("'type': 'table'", str(tg.messages))
                     report_visible = tg.visible(tg.counter)
-                    self.assertIn("写入文件 sample.txt", report_visible)
+                    self.assertIn("✓ 写入 sample.txt", report_visible)
                     self.assertIn("64k", report_visible)
 
                     # 释放并再次接手同一原会话，确认上下文完整延续
@@ -239,6 +239,7 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("桌面记录：之前失败的是 alpha", request)
                     self.assertIn("先修复配置", request)
                     self.assertIn("继续上次的工作", request)
+                    self.assertIn("fence language copy", request)
                     self.assertEqual(bot.file, original)
                     self.assertEqual(len(list(p.sessions.glob("*.jsonl"))), 1)
 
@@ -256,7 +257,7 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(server.source.exists())
                     self.assertEqual(server.destination.read_text(), "verified")
                     self.assertIn("moved_ok", str(server.requests[-1]["messages"][-1]))
-                    self.assertIn("执行命令", tg.visible(tg.counter))
+                    self.assertIn("✓ 运行 mv ", tg.visible(tg.counter))
 
                     # 真实 Pi 上下文用量面板与 /compact 协议端到端验证
                     await bot.update(message("/context"))

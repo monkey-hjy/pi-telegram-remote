@@ -43,7 +43,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
                     "model": "beta",
                     "content": [
                         {"type": "thinking", "thinking": "PRIVATE-MARKER"},
-                        {"type": "text", "text": "最终答复"},
+                        {"type": "text", "text": "最终答复\n\n```copy\n需要复制的成稿\n```"},
                     ],
                 },
             }
@@ -58,6 +58,10 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fixture / beta", self.t.visible(self.t.counter))
         self.assertNotIn("公开摘要专属标记", str(msg))
         self.assertNotIn("PRIVATE-MARKER", str(self.t.calls))
+        self.assertEqual(
+            msg["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],
+            "需要复制的成稿",
+        )
         self.assertEqual(
             [m for m, _ in self.t.calls][-2:], ["sendRichMessage", "deleteMessage"]
         )

@@ -39,6 +39,30 @@ class TelegramError(RuntimeError):
         super().__init__(f"Telegram {code}：" + brief(description, 180))
 
 
+def copy_keyboard(blocks):
+    """Copy only literal pre blocks, never interpret model text as callback markup."""
+
+    def snippets(group):
+        for block in group:
+            if block["type"] == "pre":
+                yield clean(flat(block["text"]))
+            elif block["type"] in ("details", "blockquote"):
+                yield from snippets(block["blocks"])
+
+    texts = list(snippets(blocks))
+    buttons = []
+    for i, text in enumerate(texts, 1):
+        # CopyTextButton accepts at most 256 characters. Count UTF-16 units
+        # conservatively for clients; longer blocks retain native pre controls.
+        if not text or len(text.encode("utf-16-le")) > 512:
+            continue
+        label = "📋 复制" if len(texts) == 1 else f"📋 复制第 {i} 块"
+        buttons.append([{"text": label, "copy_text": {"text": text}}])
+        if len(buttons) == 8:
+            break
+    return buttons
+
+
 class Telegram:
     def __init__(self, token, owner):
         if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
@@ -88,7 +112,9 @@ class Telegram:
                     continue
                 raise
 
-    async def _text_card(self, text, keyboard=None, mid=None):
+    async def _text_card(
+        self, text, keyboard=None, mid=None, *, preformatted=False, language=None
+    ):
         text = clean(text)
         chunks = list(split_units(text, 3980))
         if len(chunks) > 1:
@@ -102,9 +128,25 @@ class Telegram:
         if mid:
             payload["message_id"] = mid
         else:
-            payload["protect_content"] = True
+            payload["protect_content"] = False
+        if preformatted:
+            entity = {
+                "type": "pre",
+                "offset": 0,
+                "length": len(text.encode("utf-16-le")) // 2,
+            }
+            if language:
+                entity["language"] = language
+            payload["entities"] = [entity]
         try:
-            r = await self.call("editMessageText" if mid else "sendMessage", **payload)
+            try:
+                r = await self.call("editMessageText" if mid else "sendMessage", **payload)
+            except TelegramError as e:
+                if not (preformatted and keyboard and mid is None and e.code == 400):
+                    raise
+                # A definite rejection can safely retry without optional buttons.
+                payload.pop("reply_markup", None)
+                r = await self.call("sendMessage", **payload)
         except TelegramError as e:
             if mid and e.code == 400 and "not modified" in str(e).lower():
                 return mid
@@ -122,7 +164,7 @@ class Telegram:
         if keyboard or mid is not None:
             req["reply_markup"] = {"inline_keyboard": keyboard or []}
         if mid is None:
-            req["protect_content"] = True
+            req["protect_content"] = False
         else:
             req["message_id"] = mid
         r = await self.call(
@@ -179,12 +221,47 @@ class Telegram:
 
     async def send_blocks(self, blocks, *, simple=False):
         async def fallback(group):
-            for part in split_units("\n\n".join(plain(b) for b in group), 3800):
-                await self._text_card(part)
+            pending = []
+
+            async def flush():
+                for part in split_units("\n\n".join(pending), 3800):
+                    await self._text_card(part)
+                pending.clear()
+
+            async def visit(block):
+                kind = block["type"]
+                if kind == "pre":
+                    await flush()
+                    for part in split_units(clean(flat(block["text"])), 3800):
+                        await self._text_card(
+                            part,
+                            copy_keyboard([{"type": "pre", "text": part}]),
+                            preformatted=True,
+                            language=block.get("language"),
+                        )
+                elif kind in ("details", "blockquote"):
+                    if kind == "details":
+                        pending.append(flat(block["summary"]))
+                    for child in block["blocks"]:
+                        await visit(child)
+                    if kind == "blockquote" and block.get("credit"):
+                        pending.append("— " + flat(block["credit"]))
+                else:
+                    pending.append(plain(block))
+
+            for block in group:
+                await visit(block)
+            await flush()
 
         async def deliver(group):
             try:
-                await self.native(group)
+                keyboard = copy_keyboard(group)
+                try:
+                    await self.native(group, keyboard=keyboard)
+                except TelegramError as e:
+                    if not keyboard or e.code != 400:
+                        raise
+                    await self.native(group)
             except TelegramError as e:
                 if e.code not in (400, 404):
                     raise
@@ -257,7 +334,8 @@ class Telegram:
                 return ProbeResult(
                     False, "未通过：相同消息编号的编辑回执没有预期的原生内容。"
                 )
-            sample = await self.native(probe_blocks("正式结果示例 · 不调用模型"))
+            sample_blocks = probe_blocks("正式结果示例 · 不调用模型")
+            sample = await self.native(sample_blocks, keyboard=copy_keyboard(sample_blocks))
             blocks = returned(sample)
             try:
                 correct = (
@@ -284,7 +362,7 @@ class Telegram:
                 )
             return ProbeResult(
                 True,
-                "已验证：Telegram 的发送和编辑回执均为原生 Rich Messages；表格、代码、折叠表格一致，临时过程卡删除成功。请在手机上展开示例确认显示。",
+                "已验证：Telegram 的发送和编辑回执均为原生 Rich Messages；表格、代码、折叠表格一致，临时过程卡删除成功。请在手机上展开示例并点击「📋 复制」，确认显示和复制。",
             )
         except TelegramError as e:
             return ProbeResult(

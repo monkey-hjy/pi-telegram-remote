@@ -77,6 +77,13 @@ class Wire(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertEqual(list(server.messages), [92])
+            for method, body, _ in server.requests:
+                if method == "sendRichMessage":
+                    self.assertIs(body["protect_content"], False)
+            self.assertEqual(
+                server.requests[2][1]["reply_markup"]["inline_keyboard"],
+                [[{"text": "📋 复制", "copy_text": {"text": "ok = 0 < n and a & b"}}]],
+            )
             self.assertNotIn("临时过程卡", str(server.messages))
             self.assertEqual(
                 server.requests[1][1]["message_id"], server.requests[3][1]["message_id"]
