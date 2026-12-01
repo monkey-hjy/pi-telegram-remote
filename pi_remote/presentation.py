@@ -630,6 +630,18 @@ def count(data, key):
     return f"{value:,}" if type(value) is int else "未上报"
 
 
+def quota_footer_lines(quota, *, fallback="5h 未上报 · 周 未上报"):
+    """将剩余额度格式化为一条或多条独立底部行，避免多组额度挤在同一行。"""
+    if isinstance(quota, dict):
+        lines = [clean(x) for x in (quota.get("compact_lines") or ()) if clean(x)]
+        if lines:
+            return [f"额度 {line}" for line in lines]
+        line = clean(quota.get("compact_line") or "")
+        if line:
+            return [f"额度 {line}"]
+    return [f"额度 {fallback}"]
+
+
 def report(
     *,
     status,
@@ -688,15 +700,12 @@ def report(
         if type(total_tokens) is int
         else "用量未上报"
     )
-    summary_parts = [f"用时 {elapsed}", f"{turns} 轮", token_label]
+    summary_lines = [" · ".join([f"用时 {elapsed}", f"{turns} 轮", token_label])]
     if ctx:
-        summary_parts.append(f"上下文 {ctx['compact_line']}")
+        summary_lines.append(f"上下文 {ctx['compact_line']}")
     if show_quota:
-        if isinstance(quota, dict) and quota.get("compact_line"):
-            summary_parts.append(quota["compact_line"])
-        else:
-            summary_parts.append("5h 未上报 · 周 未上报")
-    yield footer(" · ".join(summary_parts))
+        summary_lines.extend(quota_footer_lines(quota))
+    yield footer("\n".join(summary_lines))
     if ctx and ctx.get("high"):
         yield blockquote(
             [para(f"提醒：当前上下文占用 {ctx['percent_text']}，可发送 /compact 压缩。")]

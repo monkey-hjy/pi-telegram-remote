@@ -1364,17 +1364,14 @@ class Bridge:
         phase = "正在停止" if r.stopping else r.phase
         count = r.usage.get("totalTokens")
         usage = "未上报" if count is None else f"{compact_tokens(count)} tokens"
-        stats_parts = [f"用量 {usage}"]
+        stats_lines = [f"用量 {usage}"]
         ctx = self.current_context(r)
         if ctx:
-            stats_parts.append(f"上下文 {ctx['compact_line']}")
+            stats_lines.append(f"上下文 {ctx['compact_line']}")
         if self._backend_caps().supports_quota_display:
             q = r.quota or self.quota_cache
-            if isinstance(q, dict) and q.get("compact_line"):
-                stats_parts.append(f"额度 {q['compact_line']}")
-            else:
-                stats_parts.append("额度 5h 未上报 · 周 未上报")
-        stats_line = " · ".join(stats_parts)
+            stats_lines.extend(presentation.quota_footer_lines(q))
+        stats_line = "\n".join(stats_lines)
         progress_info = None
         if r.progress:
             done, total = r.progress

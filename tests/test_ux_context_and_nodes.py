@@ -188,6 +188,10 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live_blocks[0]["size"], 4)
         self.assertEqual(live_blocks[1]["type"], "footer")
         self.assertEqual(live_blocks[-1]["type"], "footer")
+        live_footer_lines = live_blocks[-1]["text"].splitlines()
+        self.assertEqual(len(live_footer_lines), 2)
+        self.assertTrue(live_footer_lines[0].startswith("用量 "))
+        self.assertIn("上下文 51% (51k/100k)", live_footer_lines[1])
         self.assertIn("最近关键动态", live_visible)
         self.assertIn("✓ 编辑 pi_remote/bridge.py", live_visible)
         self.assertIn("▸ 正在运行 python3 -m unittest", live_visible)
@@ -231,8 +235,13 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         report_msg = self.tg.messages[self.tg.counter]
         report_blocks = report_msg["rich_message"]["blocks"]
         payload(report_blocks)
-        # 保证 blocks[-1] 依然是包含表格的用量详情折叠块
+        # 保证 blocks[-1] 依然是包含表格的用量详情折叠块，且底部摘要为多行
         self.assertEqual(report_blocks[-1]["blocks"][0]["type"], "table")
+        report_footers = [bl["text"] for bl in report_blocks if bl["type"] == "footer"]
+        summary_lines = report_footers[-1].splitlines()
+        self.assertGreaterEqual(len(summary_lines), 2)
+        self.assertTrue(summary_lines[0].startswith("用时 "))
+        self.assertTrue(summary_lines[1].startswith("上下文 "))
         report_text = self.tg.visible(self.tg.counter)
         # 临时卡已删，但关键节点永久保留在完成报告中
         self.assertNotIn(r.card, self.tg.messages)

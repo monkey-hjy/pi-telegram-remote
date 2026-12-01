@@ -614,10 +614,20 @@ if "--settings" in ARGS:
                 self.assertIn("3P 周 剩 2%", menu_visible)
                 self.assertIn("账户额度", str(tg.messages[menu_card]["reply_markup"]))
 
-                # 3. 执行一轮任务：运行卡与完成报告均展示真实 Agy 额度
+                # 3. 执行一轮任务：运行卡与完成报告均以多行展示真实 Agy 额度与实时用量
                 await b.update(message("查一下额度"))
-                self.assertIn("Gemini 5h 剩 94%", tg.visible(b.run.card))
+                live_footer = tg.messages[b.run.card]["rich_message"]["blocks"][-1]["text"]
+                live_lines = live_footer.splitlines()
+                self.assertTrue(live_lines[0].startswith("用量 "))
+                self.assertIn("额度 Gemini 5h 剩 94% · Gemini 周 剩 73%", live_lines)
+                self.assertIn("额度 3P 5h 剩 100% · 3P 周 剩 2%", live_lines)
                 await until(lambda: b.run is None, 6)
+                report_blocks = tg.messages[tg.counter]["rich_message"]["blocks"]
+                report_footers = [bl["text"] for bl in report_blocks if bl["type"] == "footer"]
+                summary_lines = report_footers[-1].splitlines()
+                self.assertTrue(summary_lines[0].startswith("用时 "))
+                self.assertIn("额度 Gemini 5h 剩 94% · Gemini 周 剩 73%", summary_lines)
+                self.assertIn("额度 3P 5h 剩 100% · 3P 周 剩 2%", summary_lines)
                 report_text = tg.visible(tg.counter)
                 self.assertIn("Agy 执行完成。", report_text)
                 self.assertIn("Gemini 5h 剩 94%", report_text)

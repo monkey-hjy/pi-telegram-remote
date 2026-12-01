@@ -397,6 +397,8 @@ def quota_summary(quota, *, now=None) -> dict | None:
         return None
 
     compact_parts = []
+    grouped_parts: dict[str, list[str]] = {}
+    group_order: list[str] = []
     detail_rows = []
     for w in windows:
         if not isinstance(w, dict):
@@ -406,7 +408,13 @@ def quota_summary(quota, *, now=None) -> dict | None:
             continue
         label = str(w.get("label") or "额度")
         short = str(w.get("short_label") or label)
-        compact_parts.append(f"{short} 剩 {rem}%")
+        part = f"{short} 剩 {rem}%"
+        compact_parts.append(part)
+        grp = short.split(" ", 1)[0] if " " in short else ""
+        if grp not in grouped_parts:
+            grouped_parts[grp] = []
+            group_order.append(grp)
+        grouped_parts[grp].append(part)
         bar, _ = progress_bar(rem, 100, width=10)
         reset_s = format_reset_time(w.get("resetsAt"), now=now)
         val = f"{bar} 剩 {rem}%"
@@ -414,17 +422,39 @@ def quota_summary(quota, *, now=None) -> dict | None:
             val += f" · {reset_s}"
         detail_rows.append((label, val))
 
+    credit_part = ""
     if credits:
         if credits.get("unlimited"):
-            compact_parts.append("Credits 无限")
+            credit_part = "Credits 无限"
+            compact_parts.append(credit_part)
             detail_rows.append(("Credits 余额", "无限"))
         elif credits.get("hasCredits") and credits.get("balance") is not None:
             bal = str(credits["balance"]).strip()
-            compact_parts.append(f"余额 {bal}")
+            credit_part = f"余额 {bal}"
+            compact_parts.append(credit_part)
             detail_rows.append(("Credits 余额", bal))
+
+    compact_lines = []
+    for grp in group_order:
+        items = grouped_parts[grp]
+        if len(items) <= 3:
+            compact_lines.append(" · ".join(items))
+        else:
+            for i in range(0, len(items), 2):
+                compact_lines.append(" · ".join(items[i : i + 2]))
+    if credit_part:
+        if (
+            len(group_order) == 1
+            and len(grouped_parts[group_order[0]]) <= 2
+            and len(compact_lines) == 1
+        ):
+            compact_lines[0] = f"{compact_lines[0]} · {credit_part}"
+        else:
+            compact_lines.append(credit_part)
 
     return {
         "compact_line": " · ".join(compact_parts),
+        "compact_lines": compact_lines,
         "rows": detail_rows,
         "plan": str(quota.get("planType") or ""),
         "ordinary_allowed": quota.get("ordinaryAllowed"),
