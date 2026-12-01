@@ -5,14 +5,446 @@ import contextlib
 import json
 import logging
 import os
+import re
+import select
+import shlex
+import signal
+import struct
+import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # pragma: no cover
+    fcntl = pty = termios = None  # type: ignore[assignment]
 
 from .backend import AGY_CAPABILITIES, MOBILE_INSTRUCTIONS
 from .config import Refused
 from .text import PublicSummaryFilter, brief
 
 log = logging.getLogger(__name__)
+
+_QUOTA_MIN_VALID_TS = 946684800  # 2000-01-01T00:00:00Z，用于过滤 1970-01-01 占位时间戳
+_QUOTA_GROUP_MAP = {
+    "gemini": ("gemini", "Gemini", 0),
+    "gemini-pro": ("gemini", "Gemini Pro", 0),
+    "gemini-flash": ("gemini", "Gemini Flash", 0),
+    "3p": ("3p", "3P", 1),
+    "third-party": ("3p", "3P", 1),
+    "partner": ("3p", "3P", 1),
+    "claude": ("3p", "Claude", 1),
+    "gpt": ("3p", "GPT", 1),
+    "openai": ("3p", "GPT", 1),
+}
+_QUOTA_PERIOD_SUFFIXES = (
+    (re.compile(r"(?:^|[-_])5h$"), "5h", 300, 0),
+    (re.compile(r"(?:^|[-_])(weekly|week|7d)$"), "周", 10080, 1),
+    (re.compile(r"(?:^|[-_])(daily|24h|1d)$"), "日", 1440, 0),
+    (re.compile(r"(?:^|[-_])(\d+)h$"), None, None, 0),
+    (re.compile(r"(?:^|[-_])(\d+)d$"), None, None, 1),
+)
+
+
+def _is_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _active_quota_group(model_id: str) -> str:
+    low = (model_id or "").strip().lower()
+    if not low:
+        return ""
+    if any(tok in low for tok in ("claude", "gpt", "openai", "3p")):
+        return "3p"
+    if "gemini" in low or "orchestrator" in low:
+        return "gemini"
+    return ""
+
+
+def _parse_bucket_meta(bucket_id: str) -> tuple[str, str, str, int | None, int, int]:
+    """解析 Agy 配额桶名，返回 (group_id, label, short_label, duration_mins, group_rank, period_rank)。"""
+    raw = (bucket_id or "").strip()
+    low = raw.lower()
+    period_label = ""
+    duration_mins: int | None = None
+    period_rank = 2
+    prefix = low
+
+    for pat, fixed_label, fixed_mins, rank in _QUOTA_PERIOD_SUFFIXES:
+        m = pat.search(low)
+        if not m:
+            continue
+        prefix = low[: m.start()].rstrip("-_")
+        period_rank = rank
+        if fixed_label is not None:
+            period_label = fixed_label
+            duration_mins = fixed_mins
+        elif low.endswith("h"):
+            n = int(m.group(1))
+            period_label = f"{n}h"
+            duration_mins = n * 60
+        else:
+            n = int(m.group(1))
+            period_label = f"{n}天"
+            duration_mins = n * 1440
+        break
+
+    if prefix in _QUOTA_GROUP_MAP:
+        group_id, group_label, group_rank = _QUOTA_GROUP_MAP[prefix]
+    elif prefix:
+        group_id, group_label, group_rank = prefix, prefix, 2
+    else:
+        group_id, group_label, group_rank = "", "", 2
+
+    if group_label and period_label:
+        label = (
+            f"{group_label} {period_label}额度"
+            if period_label == "周"
+            else f"{group_label} {period_label} 额度"
+        )
+        short = f"{group_label} {period_label}"
+    elif period_label:
+        label = "周额度" if period_label == "周" else f"{period_label} 额度"
+        short = period_label
+    elif group_label:
+        label = f"{group_label} 额度"
+        short = group_label
+    else:
+        label = raw or "额度"
+        short = raw or "额度"
+
+    return group_id, label, short, duration_mins, group_rank, period_rank
+
+
+def _parse_reset_ts(raw_reset_time, reset_in_seconds=None, *, now: float | None = None) -> int | None:
+    if _is_number(raw_reset_time):
+        ts = int(raw_reset_time)
+        if ts >= _QUOTA_MIN_VALID_TS:
+            return ts
+    elif isinstance(raw_reset_time, str) and raw_reset_time.strip():
+        ts = int(_parse_iso_ts(raw_reset_time))
+        if ts >= _QUOTA_MIN_VALID_TS:
+            return ts
+    if _is_number(reset_in_seconds) and float(reset_in_seconds) > 0:
+        base = time.time() if now is None else now
+        return int(round(base + float(reset_in_seconds)))
+    return None
+
+
+def _extract_tier_name(tier) -> str:
+    if isinstance(tier, dict):
+        return str(tier.get("name") or tier.get("id") or "").strip()
+    if isinstance(tier, str):
+        return tier.strip()
+    return ""
+
+
+def format_agy_quota_buckets(
+    raw: dict,
+    *,
+    plan_tier: str = "",
+    active_model: str = "",
+    now: float | None = None,
+) -> dict | None:
+    """将 Agy 配额字典（兼容 ACP primary/secondary 与 CLI statusLine 桶结构）标准化为桥接额度结构。"""
+    if not isinstance(raw, dict):
+        return None
+
+    active_group = _active_quota_group(active_model)
+    windows: list[tuple[tuple, dict]] = []
+    credits = raw.get("credits") if isinstance(raw.get("credits"), dict) else None
+    handled_keys: set[str] = set()
+
+    # 1. 优先兼容 ACP _meta 中可能出现的 primary / fiveHour / secondary / weekly 结构
+    for idx, (key, label, short, default_mins) in enumerate(
+        (
+            ("primary", "5h 额度", "5h", 300),
+            ("fiveHour", "5h 额度", "5h", 300),
+            ("secondary", "周额度", "周", 10080),
+            ("weekly", "周额度", "周", 10080),
+        )
+    ):
+        w = raw.get(key)
+        if not isinstance(w, dict):
+            continue
+        rem = w.get("remainingPercent")
+        used = w.get("usedPercent")
+        rem_frac = w.get("remaining_fraction")
+        if _is_number(rem):
+            rem_val = max(0, min(100, int(round(float(rem)))))
+            used_val = 100 - rem_val
+        elif _is_number(used):
+            used_val = max(0, min(100, int(round(float(used)))))
+            rem_val = 100 - used_val
+        elif _is_number(rem_frac):
+            rem_val = max(0, min(100, int(round(max(0.0, min(1.0, float(rem_frac))) * 100.0))))
+            used_val = 100 - rem_val
+        else:
+            continue
+        handled_keys.add(key)
+        mins = w.get("windowDurationMins")
+        resets_at = _parse_reset_ts(
+            w.get("resetsAt") if w.get("resetsAt") is not None else w.get("reset_time"),
+            w.get("reset_in_seconds"),
+            now=now,
+        )
+        windows.append(
+            (
+                (0, 0, idx, label),
+                {
+                    "label": label,
+                    "short_label": short,
+                    "usedPercent": used_val,
+                    "remainingPercent": rem_val,
+                    "resetsAt": resets_at,
+                    "durationMins": mins if type(mins) is int else default_mins,
+                    "_group": "",
+                },
+            )
+        )
+
+    # 2. 解析 Agy CLI statusLine 上报的配额桶（如 gemini-5h / gemini-weekly / 3p-5h / 3p-weekly）
+    skip_meta_keys = {"credits", "planType", "ordinaryUsageAllowed", "tier"}
+    for key, w in raw.items():
+        if key in handled_keys or key in skip_meta_keys or not isinstance(w, dict):
+            continue
+        if w.get("disabled") is True:
+            continue
+        rem_frac = w.get("remaining_fraction")
+        rem_pct = w.get("remainingPercent")
+        used_pct = w.get("usedPercent")
+        rem_amount = w.get("remaining_amount")
+
+        if _is_number(rem_frac):
+            rem_val = max(0, min(100, int(round(max(0.0, min(1.0, float(rem_frac))) * 100.0))))
+            used_val = 100 - rem_val
+        elif _is_number(rem_pct):
+            rem_val = max(0, min(100, int(round(float(rem_pct)))))
+            used_val = 100 - rem_val
+        elif _is_number(used_pct):
+            used_val = max(0, min(100, int(round(float(used_pct)))))
+            rem_val = 100 - used_val
+        elif _is_number(rem_amount):
+            if credits is None:
+                amt = float(rem_amount)
+                bal = str(int(amt)) if amt.is_integer() else f"{amt:g}"
+                credits = {"hasCredits": True, "unlimited": False, "balance": bal}
+            continue
+        else:
+            continue
+
+        group_id, label, short, default_mins, group_rank, period_rank = _parse_bucket_meta(
+            str(key)
+        )
+        mins = w.get("windowDurationMins")
+        duration = mins if type(mins) is int and mins > 0 else default_mins
+        resets_at = _parse_reset_ts(
+            w.get("reset_time") if w.get("reset_time") is not None else w.get("resetsAt"),
+            w.get("reset_in_seconds"),
+            now=now,
+        )
+        active_priority = 0 if (active_group and group_id == active_group) else 1
+        sort_key = (
+            active_priority,
+            group_rank,
+            period_rank,
+            duration if duration is not None else 10**9,
+            label,
+        )
+        windows.append(
+            (
+                sort_key,
+                {
+                    "label": label,
+                    "short_label": short,
+                    "usedPercent": used_val,
+                    "remainingPercent": rem_val,
+                    "resetsAt": resets_at,
+                    "durationMins": duration,
+                    "_group": group_id,
+                },
+            )
+        )
+
+    if not windows and credits is None:
+        return None
+
+    windows.sort(key=lambda item: item[0])
+    ordered = [item[1] for item in windows]
+
+    ordinary = raw.get("ordinaryUsageAllowed")
+    if not isinstance(ordinary, bool):
+        scoped = [w for w in ordered if active_group and w.get("_group") == active_group]
+        target = scoped or ordered
+        if target:
+            ordinary = all(w["remainingPercent"] > 0 for w in target)
+        else:
+            ordinary = None
+
+    clean_windows = [{k: v for k, v in w.items() if k != "_group"} for w in ordered]
+    plan = str(raw.get("planType") or plan_tier or "").strip()
+    return {
+        "planType": plan,
+        "ordinaryAllowed": ordinary,
+        "windows": clean_windows,
+        "credits": credits,
+        "error": "",
+    }
+
+
+def probe_agy_cli_quota(
+    agy_bin: str,
+    *,
+    cwd: Path | str | None = None,
+    env: dict | None = None,
+    total_timeout: float = 12.0,
+    startup_timeout: float = 2.5,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """通过 `agy --settings` 临时 statusLine 钩子在 PTY 中读取一次实时配额快照。"""
+    if pty is None or not agy_bin:
+        return {"ok": False, "reason": "unsupported", "error": ""}
+
+    run_env = dict(os.environ if env is None else env)
+    run_env.pop("TELEGRAM_BOT_TOKEN", None)
+    if not run_env.get("TERM") or run_env.get("TERM") == "dumb":
+        run_env["TERM"] = "xterm-256color"
+
+    with tempfile.TemporaryDirectory(prefix="agy-quota-") as tmp:
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o700)
+        latest = os.path.join(tmp, "latest.json")
+        script = os.path.join(tmp, "capture.sh")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f"t={shlex.quote(tmp)}/tmp.$$\n"
+                f"cat > \"$t\" && mv -f \"$t\" {shlex.quote(latest)}\n"
+            )
+        os.chmod(script, 0o700)
+        settings = json.dumps(
+            {"statusLine": {"type": "command", "command": script, "enabled": True}},
+            ensure_ascii=False,
+        )
+
+        master, slave = pty.openpty()
+        if fcntl is not None and termios is not None:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(
+                    slave,
+                    termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 24, 80, 0, 0),
+                )
+
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [agy_bin, "--settings", settings],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+                start_new_session=True,
+                env=run_env,
+                cwd=str(cwd) if cwd else None,
+            )
+        except OSError as exc:
+            os.close(slave)
+            os.close(master)
+            return {"ok": False, "reason": "error", "error": f"无法启动 Agy 读取额度：{exc}"}
+
+        os.close(slave)
+        t0 = time.monotonic()
+        saw_activity = False
+        last_state = ""
+        found: dict | None = None
+
+        def _read_latest() -> dict | None:
+            if not os.path.exists(latest):
+                return None
+            try:
+                with open(latest, encoding="utf-8") as f:
+                    obj = json.load(f)
+                return obj if isinstance(obj, dict) else None
+            except (OSError, ValueError):
+                return None
+
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"ok": False, "reason": "cancelled", "error": ""}
+                elapsed = time.monotonic() - t0
+                if elapsed >= total_timeout:
+                    break
+                if not saw_activity and elapsed >= startup_timeout:
+                    break
+                try:
+                    ready, _, _ = select.select([master], [], [], 0.08)
+                except (OSError, ValueError):
+                    break
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if chunk:
+                            saw_activity = True
+                    except OSError:
+                        break
+                snap = _read_latest()
+                if snap is not None:
+                    saw_activity = True
+                    st = snap.get("agent_state")
+                    if isinstance(st, str) and st:
+                        last_state = st
+                    q = snap.get("quota")
+                    if isinstance(q, dict) and q:
+                        found = snap
+                        break
+                if proc.poll() is not None:
+                    snap = _read_latest()
+                    if snap is not None and isinstance(snap.get("quota"), dict) and snap["quota"]:
+                        found = snap
+                    break
+        finally:
+            if proc is not None:
+                for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+                    if proc.poll() is not None:
+                        break
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(proc.pid, sig)
+                    try:
+                        proc.wait(timeout=wait_s)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=1.0)
+            with contextlib.suppress(OSError):
+                os.close(master)
+
+        if found is not None:
+            return {
+                "ok": True,
+                "quota": found["quota"],
+                "plan_tier": str(found.get("plan_tier") or ""),
+                "snapshot": found,
+            }
+        if last_state == "authenticating":
+            return {
+                "ok": False,
+                "reason": "auth",
+                "error": "Agy 尚未登录，无法读取账户额度；请先在终端运行 agy 登录。",
+            }
+        if not saw_activity:
+            return {"ok": False, "reason": "no_activity", "error": ""}
+        return {
+            "ok": False,
+            "reason": "timeout",
+            "error": "读取 Agy 账户额度超时，请稍后点击刷新重试。",
+        }
 
 _KIND_MAP = {
     "read": "read",
@@ -87,7 +519,28 @@ class Agy:
         self._tool_started_ms: dict[str, float] = {}
         self._history_messages: list[dict] = []
         self._last_stats: dict = {}
+        self._session_tokens: dict[str, int] = {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "total": 0,
+        }
+        self._turn_active = False
+        self._turn_live_total = 0
+        self._turn_usage_reported: dict[str, int] | None = None
+        self._last_quota_refresh_mid_turn: float = 0.0
         self._raw_quota: dict | None = None
+        self._quota_buckets: dict | None = None
+        self._plan_tier: str = ""
+        self._acp_quota_seen = False
+        self._agy_bin: str = ""
+        self._agy_env: dict[str, str] | None = None
+        self._quota_error: str = ""
+        self._quota_cooldown_until: float = 0.0
+        self._last_quota_probe_ts: float = 0.0
+        self._quota_task: asyncio.Task | None = None
+        self._quota_cancel = threading.Event()
 
     async def start(self, config, project, sid, file, lease):
         env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
@@ -103,6 +556,9 @@ class Agy:
         argv.extend(config.agy_extra_args)
 
         self.project_root = project.root
+        self._agy_bin = config.agy
+        self._agy_env = env
+        self._quota_cancel.clear()
         self._skip_permissions = config.agy_skip_permissions
         self.proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -139,6 +595,8 @@ class Agy:
             else:
                 res = await self.rpc("session/new", base_params, timeout=20)
             self._ingest_session_response(res, fallback_sid=sid)
+            if not self._acp_quota_seen and self._agy_bin:
+                self._schedule_quota_refresh(emit_event=True)
             return await self.get_state()
         except BaseException:
             await self.close()
@@ -415,6 +873,7 @@ class Agy:
                         "_received": time.monotonic(),
                     }
                 )
+                self._maybe_refresh_quota_mid_turn()
             return
 
         if kind == "usage_update":
@@ -423,27 +882,57 @@ class Agy:
             payload = {}
             if type(used) is int and type(size) is int and size > 0:
                 self.context_window = size
-                payload["contextUsage"] = {
+                ctx_usage = {
                     "tokens": used,
                     "contextWindow": size,
                     "percent": used * 100.0 / size,
                 }
+                self._last_stats["contextUsage"] = ctx_usage
+                payload["contextUsage"] = ctx_usage
             tok = upd.get("usage") if isinstance(upd.get("usage"), dict) else {}
             if tok:
-                total_tok = {
-                    "input": tok.get("inputTokens", 0),
-                    "output": tok.get("outputTokens", 0),
-                    "cacheRead": tok.get("cachedReadTokens", 0),
-                    "cacheWrite": tok.get("cachedWriteTokens", 0),
-                    "totalTokens": tok.get("totalTokens")
-                    or (tok.get("inputTokens", 0) + tok.get("outputTokens", 0)),
+                step_tok = {
+                    "input": int(tok.get("inputTokens") or 0),
+                    "output": int(tok.get("outputTokens") or 0),
+                    "cacheRead": int(tok.get("cachedReadTokens") or 0),
+                    "cacheWrite": int(tok.get("cachedWriteTokens") or 0),
+                    "totalTokens": int(
+                        tok.get("totalTokens")
+                        or (
+                            int(tok.get("inputTokens") or 0)
+                            + int(tok.get("outputTokens") or 0)
+                            + int(tok.get("cachedReadTokens") or 0)
+                            + int(tok.get("cachedWriteTokens") or 0)
+                        )
+                    ),
                 }
-                payload["total"] = total_tok
-                self._last_stats = {"tokens": {**total_tok, "total": total_tok["totalTokens"]}}
+                self._turn_usage_reported = step_tok
+                cum_tok = {
+                    "input": self._session_tokens["input"] + step_tok["input"],
+                    "output": self._session_tokens["output"] + step_tok["output"],
+                    "cacheRead": self._session_tokens["cacheRead"] + step_tok["cacheRead"],
+                    "cacheWrite": self._session_tokens["cacheWrite"] + step_tok["cacheWrite"],
+                    "totalTokens": self._session_tokens["total"] + step_tok["totalTokens"],
+                }
+                payload["total"] = cum_tok
+                self._last_stats["tokens"] = {**cum_tok, "total": cum_tok["totalTokens"]}
+            elif self._turn_active and type(used) is int and used > 0:
+                # 真实 agy acp 在轮次进行中每完成一步模型调用都会上报当前步的 used，
+                # 累加每步 used 即可实时反映本任务已消耗 tokens，避免运行卡一直显示“未上报”。
+                self._turn_live_total += used
+                live_total = self._session_tokens["total"] + self._turn_live_total
+                payload["total"] = {"totalTokens": live_total}
+                self._last_stats["tokens"] = {
+                    **self._session_tokens,
+                    "total": live_total,
+                    "totalTokens": live_total,
+                }
             if payload:
                 self._enqueue({"type": "usage_updated", **payload})
             if self._maybe_ingest_quota(upd):
                 self._enqueue({"type": "quota_updated"}, drop_if_full=True)
+            else:
+                self._maybe_refresh_quota_mid_turn()
             return
 
         if kind == "session_info_update":
@@ -488,6 +977,9 @@ class Agy:
             return False
         meta = container.get("_meta") if isinstance(container.get("_meta"), dict) else {}
         agy_meta = meta.get("antigravity") if isinstance(meta.get("antigravity"), dict) else {}
+        tier_name = _extract_tier_name(agy_meta.get("tier"))
+        if tier_name:
+            self._plan_tier = tier_name
         raw = (
             container.get("quota")
             or container.get("rateLimits")
@@ -496,56 +988,123 @@ class Agy:
         )
         if not isinstance(raw, dict):
             return False
-        windows = []
-        for key, label, short, default_mins in (
-            ("primary", "5h 额度", "5h", 300),
-            ("fiveHour", "5h 额度", "5h", 300),
-            ("secondary", "周额度", "周", 10080),
-            ("weekly", "周额度", "周", 10080),
-        ):
-            w = raw.get(key)
-            if not isinstance(w, dict):
-                continue
-            rem = w.get("remainingPercent")
-            used = w.get("usedPercent")
-            if type(rem) is int:
-                rem_val = max(0, min(100, rem))
-                used_val = 100 - rem_val
-            elif type(used) is int:
-                used_val = max(0, min(100, used))
-                rem_val = 100 - used_val
-            else:
-                continue
-            mins = w.get("windowDurationMins")
-            windows.append(
-                {
-                    "label": label,
-                    "short_label": short,
-                    "usedPercent": used_val,
-                    "remainingPercent": rem_val,
-                    "resetsAt": w.get("resetsAt") if type(w.get("resetsAt")) is int else None,
-                    "durationMins": mins if type(mins) is int else default_mins,
-                }
-            )
-        if not windows:
+        formatted = format_agy_quota_buckets(
+            raw,
+            plan_tier=self._plan_tier,
+            active_model=self.model,
+        )
+        if formatted is None:
             return False
-        self._raw_quota = {
-            "planType": str(raw.get("planType") or agy_meta.get("tier") or ""),
-            "ordinaryAllowed": raw.get("ordinaryUsageAllowed"),
-            "windows": windows,
-            "credits": raw.get("credits") if isinstance(raw.get("credits"), dict) else None,
-            "error": "",
-        }
+        self._acp_quota_seen = True
+        self._quota_buckets = dict(raw)
+        self._raw_quota = formatted
+        self._quota_error = ""
         return True
 
+    def _schedule_quota_refresh(self, *, emit_event: bool = False) -> asyncio.Task:
+        if self._quota_task and not self._quota_task.done():
+            return self._quota_task
+        self._quota_task = asyncio.create_task(
+            self._refresh_cli_quota(emit_event=emit_event)
+        )
+        return self._quota_task
+
+    def _maybe_refresh_quota_mid_turn(self) -> None:
+        if (
+            not self._turn_active
+            or self.dead
+            or self._acp_quota_seen
+            or not self._agy_bin
+            or self._raw_quota is None
+        ):
+            return
+        now = time.monotonic()
+        if now - self._last_quota_refresh_mid_turn < 45.0:
+            return
+        self._last_quota_refresh_mid_turn = now
+        self._schedule_quota_refresh(emit_event=True)
+
+    async def _probe_cli_quota(self) -> dict:
+        return await asyncio.to_thread(
+            probe_agy_cli_quota,
+            self._agy_bin,
+            cwd=self.project_root,
+            env=self._agy_env,
+            cancel_event=self._quota_cancel,
+        )
+
+    async def _refresh_cli_quota(self, *, emit_event: bool = False) -> None:
+        if self.dead or not self._agy_bin:
+            return
+        try:
+            res = await self._probe_cli_quota()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - 防御性兜底
+            log.debug("Agy CLI 额度探测异常: %s", exc)
+            return
+        self._last_quota_probe_ts = time.monotonic()
+        if not isinstance(res, dict):
+            return
+        if res.get("ok") and isinstance(res.get("quota"), dict):
+            plan = str(res.get("plan_tier") or self._plan_tier or "").strip()
+            if plan:
+                self._plan_tier = plan
+            formatted = format_agy_quota_buckets(
+                res["quota"],
+                plan_tier=self._plan_tier,
+                active_model=self.model,
+            )
+            if formatted is not None:
+                self._quota_buckets = dict(res["quota"])
+                self._raw_quota = formatted
+                self._quota_error = ""
+                self._quota_cooldown_until = 0.0
+                if emit_event and not self.dead:
+                    self._enqueue({"type": "quota_updated"}, drop_if_full=True)
+            return
+        reason = str(res.get("reason") or "")
+        if reason == "no_activity" and self._raw_quota is None:
+            self._quota_cooldown_until = time.monotonic() + 60.0
+        err = str(res.get("error") or "").strip()
+        if err:
+            self._quota_error = err
+
+    def _build_current_quota(self) -> dict | None:
+        if self._quota_buckets is not None:
+            rebuilt = format_agy_quota_buckets(
+                self._quota_buckets,
+                plan_tier=self._plan_tier,
+                active_model=self.model,
+            )
+            if rebuilt is not None:
+                self._raw_quota = rebuilt
+                return rebuilt
+        return self._raw_quota
+
     async def get_account_quota(self, *, refresh: bool = True):
-        del refresh
-        if self._raw_quota is not None:
-            return self._raw_quota
+        if refresh and not self.dead and not self._acp_quota_seen and self._agy_bin:
+            now = time.monotonic()
+            if self._quota_task and not self._quota_task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._quota_task
+            elif now >= self._quota_cooldown_until and (
+                self._raw_quota is None or now - self._last_quota_probe_ts >= 2.0
+            ):
+                task = self._schedule_quota_refresh(emit_event=False)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        current = self._build_current_quota()
+        if current is not None:
+            return current
+        if not refresh and not self._quota_error:
+            return None
         return {
             "windows": [],
             "credits": None,
-            "error": "Agy ACP 协议暂未上报账户 5h / 周余额（交互终端可用 /usage 查看）。",
+            "error": self._quota_error
+            or "Agy ACP 协议暂未上报账户 5h / 周余额（请确认本机 agy 已登录，或在交互终端用 /usage 查看）。",
         }
 
     async def get_available_models(self):
@@ -620,6 +1179,10 @@ class Agy:
         self._turn_text = []
         self._turn_thought_started = False
         self._turn_aborted = False
+        self._turn_active = True
+        self._turn_live_total = 0
+        self._turn_usage_reported = None
+        self._last_quota_refresh_mid_turn = time.monotonic()
         self._tool_meta.clear()
         self._tool_started_ms.clear()
         self._summary_filter.reset()
@@ -629,9 +1192,56 @@ class Agy:
         self._prompt_task = asyncio.create_task(self._run_prompt(text))
         return {"handled": False}
 
+    def _commit_turn_usage(self, usage: dict | None) -> None:
+        if isinstance(usage, dict) and any(
+            k in usage
+            for k in (
+                "inputTokens",
+                "outputTokens",
+                "cachedReadTokens",
+                "cachedWriteTokens",
+                "totalTokens",
+            )
+        ):
+            turn_in = int(usage.get("inputTokens") or 0)
+            turn_out = int(usage.get("outputTokens") or 0)
+            turn_cr = int(usage.get("cachedReadTokens") or 0)
+            turn_cw = int(usage.get("cachedWriteTokens") or 0)
+            turn_tot = int(
+                usage.get("totalTokens")
+                or (turn_in + turn_out + turn_cr + turn_cw)
+            )
+            self._session_tokens["input"] += turn_in
+            self._session_tokens["output"] += turn_out
+            self._session_tokens["cacheRead"] += turn_cr
+            self._session_tokens["cacheWrite"] += turn_cw
+            self._session_tokens["total"] += turn_tot
+        elif self._turn_usage_reported is not None:
+            rep = self._turn_usage_reported
+            self._session_tokens["input"] += rep["input"]
+            self._session_tokens["output"] += rep["output"]
+            self._session_tokens["cacheRead"] += rep["cacheRead"]
+            self._session_tokens["cacheWrite"] += rep["cacheWrite"]
+            self._session_tokens["total"] += rep["totalTokens"]
+        elif self._turn_live_total > 0:
+            self._session_tokens["total"] += self._turn_live_total
+        else:
+            return
+
+        tot = {
+            "input": self._session_tokens["input"],
+            "output": self._session_tokens["output"],
+            "cacheRead": self._session_tokens["cacheRead"],
+            "cacheWrite": self._session_tokens["cacheWrite"],
+            "totalTokens": self._session_tokens["total"],
+        }
+        self._last_stats["tokens"] = {**tot, "total": tot["totalTokens"]}
+        self._enqueue({"type": "usage_updated", "total": tot})
+
     async def _run_prompt(self, text: str):
         err_msg = ""
         stop_reason = "end_turn"
+        result_usage = None
         try:
             res = await self.rpc(
                 "session/prompt",
@@ -643,24 +1253,22 @@ class Agy:
             )
             if isinstance(res, dict):
                 stop_reason = str(res.get("stopReason") or "end_turn")
-                usage = res.get("usage")
-                if isinstance(usage, dict):
-                    tot = {
-                        "input": usage.get("inputTokens", 0),
-                        "output": usage.get("outputTokens", 0),
-                        "cacheRead": usage.get("cachedReadTokens", 0),
-                        "cacheWrite": usage.get("cachedWriteTokens", 0),
-                        "totalTokens": usage.get("totalTokens")
-                        or (usage.get("inputTokens", 0) + usage.get("outputTokens", 0)),
-                    }
-                    self._last_stats["tokens"] = {**tot, "total": tot["totalTokens"]}
-                    self._enqueue({"type": "usage_updated", "total": tot})
+                if isinstance(res.get("usage"), dict):
+                    result_usage = res["usage"]
         except asyncio.CancelledError:
+            self._turn_active = False
+            self._turn_live_total = 0
+            self._turn_usage_reported = None
             return
         except (Refused, OSError) as exc:
             err_msg = str(exc)
         finally:
             self._prompt_task = None
+
+        self._commit_turn_usage(result_usage)
+        self._turn_active = False
+        self._turn_live_total = 0
+        self._turn_usage_reported = None
 
         final_text = "".join(self._turn_text).strip()
         if final_text:
@@ -728,6 +1336,11 @@ class Agy:
         del event
 
     async def close(self) -> bool:
+        self._quota_cancel.set()
+        if self._quota_task and not self._quota_task.done():
+            self._quota_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._quota_task
         if not self.proc:
             return False
         if self._prompt_task and not self._prompt_task.done():

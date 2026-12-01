@@ -516,10 +516,10 @@ def context_panel_blocks(
 
 
 def quota_panel_blocks(*, project, backend_label, quota):
-    """Codex 账户额度详情面板（5h / 周额度 / Credits 余额）。"""
+    """Codex / Agy 账户额度详情面板（5h / 周额度 / Credits 余额）。"""
     blocks = [heading(f"{clean(backend_label)} 账户额度 · {project}", 4)]
     if not isinstance(quota, dict):
-        blocks.append(footer("暂无额度信息，请先连接 Codex 会话或点击刷新。"))
+        blocks.append(footer(f"暂无额度信息，请先连接 {clean(backend_label)} 会话或点击刷新。"))
         return blocks
     if quota.get("error") and not quota.get("rows"):
         blocks.append(blockquote([para(quota["error"])]))

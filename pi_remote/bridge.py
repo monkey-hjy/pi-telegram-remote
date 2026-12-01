@@ -73,6 +73,7 @@ BRIDGE_COMMANDS = {
     "nodes",
     "backend",
     "quota",
+    "usage",
 }
 COMPACT_REASON_LABELS = {
     "manual": "手动压缩",
@@ -535,6 +536,8 @@ class Bridge:
         second_row = [B("上下文用量", "context")]
         if caps.supports_compact:
             second_row.append(B("压缩上下文", "compact"))
+        elif caps.supports_account_quota:
+            second_row.append(B("账户额度", "quota"))
         rows = [
             [B("模型", "models"), B("推理强度", "levels")],
             second_row,
@@ -559,7 +562,7 @@ class Bridge:
         with suppress(Refused, OSError):
             raw = await self.backend.get_account_quota(refresh=refresh)
             q = quota_summary(raw)
-            if q is not None:
+            if q is not None and (q.get("rows") or q.get("compact_line")):
                 self.quota_cache = q
             return q
         return self.quota_cache
@@ -1282,7 +1285,7 @@ class Bridge:
                 if cmd_arg:
                     return await self.switch_backend(cmd_arg.strip().lower())
                 return await self.action(B("", "backends"), None)
-            if cmd == "quota":
+            if cmd in ("quota", "usage"):
                 self.input = None
                 return await self.quota_view()
             if cmd == "context":
@@ -1556,6 +1559,20 @@ class Bridge:
                         if isinstance(e.get("level"), str):
                             self.info["thinkingLevel"] = e["level"]
                         continue
+                    if kind == "quota_updated":
+                        q = await self.current_quota(refresh=False)
+                        if self.run:
+                            self.run.quota = q
+                            await self.maybe_refresh_run(self.run)
+                        continue
+                    if kind == "usage_updated" and not self.run:
+                        cu = e.get("contextUsage")
+                        if isinstance(cu, dict):
+                            self.compacted_estimate = None
+                            if not isinstance(self.stats, dict):
+                                self.stats = {}
+                            self.stats["contextUsage"] = cu
+                        continue
                     if self.compacting and not self.run:
                         if kind in ("compaction_start", "auto_compaction_start"):
                             self.compact_phase = "正在由模型生成上下文摘要"
@@ -1605,10 +1622,8 @@ class Bridge:
                             await self.show_run(r)
                     elif kind == "preview":
                         r.draft = (r.draft + str(e.get("text", "")))[:9000]
-                    elif kind == "quota_updated":
-                        r.quota = await self.current_quota(refresh=False)
-                        await self.maybe_refresh_run(r)
                     elif kind == "usage_updated":
+                        had_total = r.usage.get("totalTokens") is not None
                         cu = e.get("contextUsage")
                         if isinstance(cu, dict):
                             self.compacted_estimate = None
@@ -1626,7 +1641,10 @@ class Bridge:
                                     r.usage[src_k] = max(
                                         0, tot[src_k] - r.usage_baseline.get(base_k, 0)
                                     )
-                        await self.maybe_refresh_run(r)
+                        first_total = (not had_total) and (
+                            r.usage.get("totalTokens") is not None
+                        )
+                        await self.maybe_refresh_run(r, force=first_total)
                     elif kind in ("tool_execution_start", "tool_execution_end"):
                         tool = e.get("toolName") or ""
                         call_id = e.get("toolCallId") or ""
@@ -1927,79 +1945,82 @@ class Bridge:
         r = self.run
         if not r:
             return
-        self.run = None
         self.db.end(r.id, status, cleanup="uncertain")
         self.ui.forget(r.card)
         r.public_summary = r.public_update = r.draft = r.last_draft = ""
         if self.input and self.input[0] == "steer":
             self.input = None
-        stats = {}
-        if with_stats and self.backend and not self.backend.dead:
-            with suppress(Refused, OSError):
-                self.info = await self.backend.get_state()
-                sfile = self.info.get("sessionFile") or ""
-                if sfile and not self.file:
-                    self.file = Path(sfile)
-            await self.refresh_stats()
-            stats = self.stats if isinstance(self.stats, dict) else {}
-        if status != "已完成":
-            self.queue.clear()
-        # 收尾尚未收到结束事件的工具节点，避免正式报告里遗留“进行中”图标
-        for item in r.milestones:
-            disp = item.get("display", "")
-            is_pending = item.get("status") == "running" or disp.startswith(("⏳ ", "● "))
-            if is_pending:
-                body = disp[2:] if disp.startswith(("⏳ ", "● ")) else disp
-                if status == "已停止":
-                    item["display"] = f"■ {body}（已中止）"
-                    item["status"] = "info"
-                    item["action"] = ""
-                elif status == "已完成":
-                    item["display"] = f"• {body}"
-                    item["status"] = "info"
-                    item["action"] = ""
-                else:
-                    item["display"] = f"⚠ {body}（未确认结束）"
-                    item["status"] = "info"
-                    item["action"] = ""
-        if r.milestones:
-            key_recent = presentation.select_key_milestones(r.milestones, limit=36)
-            picked = key_recent or r.milestones[-6:]
-            self.recent_nodes.extend(m["display"] for m in picked)
-            self.recent_nodes = self.recent_nodes[-36:]
-        ctx = self.current_context(r if not stats.get("contextUsage") else None)
-        caps = self._backend_caps()
-        quota = r.quota or self.quota_cache
-        if with_stats and caps.supports_quota_display and self.backend and not self.backend.dead:
-            refreshed = await self.current_quota(refresh=True)
-            if refreshed is not None:
-                quota = refreshed
-        blocks = presentation.report(
-            status=status,
-            title=r.title,
-            project=self.project.name,
-            model=r.model,
-            answer=r.answer,
-            error=r.error,
-            turns=r.turns,
-            elapsed=duration(time.monotonic() - r.start),
-            waited="00:00",
-            usage=r.usage,
-            session=stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {},
-            milestones=r.milestones,
-            ctx=ctx,
-            quota=quota,
-            show_quota=caps.supports_quota_display,
-        )
         try:
-            await self.tg.send_blocks(blocks)
-        except (TelegramError, ValueError):
-            self.queue.clear()
-            self.db.end(r.id, status + "，结果投递未确认", cleanup="uncertain")
-            await self.retire(r.id, r.card, "uncertain")
-            return
-        self.db.end(r.id, status, cleanup="delete")
-        await self.retire(r.id, r.card, "delete")
+            stats = {}
+            if with_stats and self.backend and not self.backend.dead:
+                with suppress(Refused, OSError):
+                    self.info = await self.backend.get_state()
+                    sfile = self.info.get("sessionFile") or ""
+                    if sfile and not self.file:
+                        self.file = Path(sfile)
+                await self.refresh_stats()
+                stats = self.stats if isinstance(self.stats, dict) else {}
+            if status != "已完成":
+                self.queue.clear()
+            # 收尾尚未收到结束事件的工具节点，避免正式报告里遗留“进行中”图标
+            for item in r.milestones:
+                disp = item.get("display", "")
+                is_pending = item.get("status") == "running" or disp.startswith(("⏳ ", "● "))
+                if is_pending:
+                    body = disp[2:] if disp.startswith(("⏳ ", "● ")) else disp
+                    if status == "已停止":
+                        item["display"] = f"■ {body}（已中止）"
+                        item["status"] = "info"
+                        item["action"] = ""
+                    elif status == "已完成":
+                        item["display"] = f"• {body}"
+                        item["status"] = "info"
+                        item["action"] = ""
+                    else:
+                        item["display"] = f"⚠ {body}（未确认结束）"
+                        item["status"] = "info"
+                        item["action"] = ""
+            if r.milestones:
+                key_recent = presentation.select_key_milestones(r.milestones, limit=36)
+                picked = key_recent or r.milestones[-6:]
+                self.recent_nodes.extend(m["display"] for m in picked)
+                self.recent_nodes = self.recent_nodes[-36:]
+            ctx = self.current_context(r if not stats.get("contextUsage") else None)
+            caps = self._backend_caps()
+            quota = r.quota or self.quota_cache
+            if with_stats and caps.supports_quota_display and self.backend and not self.backend.dead:
+                refreshed = await self.current_quota(refresh=True)
+                if refreshed is not None:
+                    quota = refreshed
+            blocks = presentation.report(
+                status=status,
+                title=r.title,
+                project=self.project.name,
+                model=r.model,
+                answer=r.answer,
+                error=r.error,
+                turns=r.turns,
+                elapsed=duration(time.monotonic() - r.start),
+                waited="00:00",
+                usage=r.usage,
+                session=stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {},
+                milestones=r.milestones,
+                ctx=ctx,
+                quota=quota,
+                show_quota=caps.supports_quota_display,
+            )
+            try:
+                await self.tg.send_blocks(blocks)
+            except (TelegramError, ValueError):
+                self.queue.clear()
+                self.db.end(r.id, status + "，结果投递未确认", cleanup="uncertain")
+                await self.retire(r.id, r.card, "uncertain")
+                return
+            self.db.end(r.id, status, cleanup="delete")
+            await self.retire(r.id, r.card, "delete")
+        finally:
+            if self.run is r:
+                self.run = None
         if self.queue:
             text = self.queue.popleft()
             try:

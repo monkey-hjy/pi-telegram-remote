@@ -8,11 +8,17 @@ import unittest
 from pathlib import Path
 
 from pi_remote import __main__ as cli
-from pi_remote.agy import Agy, list_agy_sessions
+from pi_remote.agy import (
+    Agy,
+    format_agy_quota_buckets,
+    list_agy_sessions,
+    probe_agy_cli_quota,
+)
 from pi_remote.bridge import Bridge
 from pi_remote.codex import Codex
 from pi_remote.config import Config, Project, Refused, load
 from pi_remote.state import State
+from pi_remote.text import quota_summary
 from tests.support import FakePi, FakeTelegram, click, message, until
 
 MOCK_ACP_SERVER = r'''
@@ -438,6 +444,347 @@ class AgyProtocolAndTripleBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b._active_backend_name(), "agy")
 
 
+class AgyQuotaAdapterTests(unittest.IsolatedAsyncioTestCase):
+    def test_format_agy_quota_buckets_and_model_ordering(self):
+        raw = {
+            "3p-5h": {
+                "remaining_fraction": 1,
+                "reset_time": "1970-01-01T00:00:00Z",
+                "reset_in_seconds": 0,
+            },
+            "3p-weekly": {
+                "remaining_fraction": 0.0121141,
+                "reset_time": "2026-12-03T08:47:42Z",
+                "reset_in_seconds": 148880,
+            },
+            "gemini-5h": {
+                "remaining_fraction": 0.9624,
+                "reset_time": "2026-12-01T20:05:41Z",
+                "reset_in_seconds": 16759,
+            },
+            "gemini-weekly": {
+                "remaining_fraction": 0.7358,
+                "reset_time": "2026-12-08T06:04:15Z",
+                "reset_in_seconds": 571073,
+            },
+            "ai-credits": {
+                "remaining_amount": 42,
+            },
+            "legacy-disabled": {
+                "remaining_fraction": 0.5,
+                "disabled": True,
+            },
+        }
+        q_gem = format_agy_quota_buckets(
+            raw, plan_tier="Google AI Pro", active_model="gemini-4-neon-high"
+        )
+        self.assertIsNotNone(q_gem)
+        self.assertEqual(q_gem["planType"], "Google AI Pro")
+        self.assertTrue(q_gem["ordinaryAllowed"])
+        self.assertEqual(
+            [w["short_label"] for w in q_gem["windows"]],
+            ["Gemini 5h", "Gemini 周", "3P 5h", "3P 周"],
+        )
+        self.assertEqual(
+            [w["remainingPercent"] for w in q_gem["windows"]],
+            [96, 74, 100, 1],
+        )
+        # 1970-01-01 占位重置时间应被过滤为 None
+        self.assertIsNone(q_gem["windows"][2]["resetsAt"])
+        self.assertIsNotNone(q_gem["windows"][0]["resetsAt"])
+        self.assertEqual(q_gem["credits"]["balance"], "42")
+
+        # 切换到 Claude 模型时，3P 分组应排到最前
+        q_3p = format_agy_quota_buckets(
+            raw, plan_tier="Google AI Pro", active_model="claude-opus-5-5-high"
+        )
+        self.assertEqual(
+            [w["short_label"] for w in q_3p["windows"]],
+            ["3P 5h", "3P 周", "Gemini 5h", "Gemini 周"],
+        )
+
+        # 当前模型组有窗口耗尽时 ordinaryAllowed 应为 False
+        exhausted = dict(raw)
+        exhausted["3p-weekly"] = {"remaining_fraction": 0.0, "reset_in_seconds": 3600}
+        q_exhausted = format_agy_quota_buckets(
+            exhausted, plan_tier="Google AI Pro", active_model="claude-opus-5-5-high"
+        )
+        self.assertFalse(q_exhausted["ordinaryAllowed"])
+
+    async def test_agy_cli_statusline_probe_and_telegram_quota_views(self):
+        mock_cli_script = r'''
+import json, subprocess, sys, time
+
+CWD = sys.argv[1]
+ARGS = sys.argv[2:]
+
+if "--settings" in ARGS:
+    idx = ARGS.index("--settings")
+    cfg = json.loads(ARGS[idx + 1])
+    cmd = cfg["statusLine"]["command"]
+    payload = {
+        "agent_state": "idle",
+        "plan_tier": "Google AI Pro",
+        "quota": {
+            "3p-5h": {
+                "remaining_fraction": 1,
+                "reset_time": "1970-01-01T00:00:00Z",
+                "reset_in_seconds": 0,
+            },
+            "3p-weekly": {
+                "remaining_fraction": 0.02,
+                "reset_time": "2026-12-03T08:47:42Z",
+                "reset_in_seconds": 148880,
+            },
+            "gemini-5h": {
+                "remaining_fraction": 0.94,
+                "reset_time": "2026-12-01T20:05:41Z",
+                "reset_in_seconds": 16759,
+            },
+            "gemini-weekly": {
+                "remaining_fraction": 0.73,
+                "reset_time": "2026-12-08T06:04:15Z",
+                "reset_in_seconds": 571073,
+            },
+        },
+    }
+    subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        input=json.dumps(payload).encode("utf-8"),
+        check=True,
+    )
+    sys.stdout.write("ready\n")
+    sys.stdout.flush()
+    time.sleep(5)
+    sys.exit(0)
+''' + "\n" + MOCK_ACP_SERVER
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "demo"
+            root.mkdir()
+            script = base / "mock_agy_full.py"
+            script.write_text(mock_cli_script)
+            wrapper = base / "agy-full"
+            wrapper.write_text(
+                f'#!/bin/sh\nexec {sys.executable} {script} {root} "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            p = Project("demo", root, base / "pi_sessions")
+            cfg = Config(
+                123,
+                "pi",
+                base / "state",
+                base / "agent",
+                {"demo": p},
+                backend="agy",
+                backends=("pi", "codex", "agy"),
+                codex_home=base / "codex_home",
+                agy=str(wrapper),
+                agy_home=base / "agy_home",
+            )
+            st = State(cfg.state)
+            tg = FakeTelegram()
+            b = Bridge(cfg, st, tg, FakePi, codex_factory=Codex, agy_factory=Agy)
+            try:
+                # 1. /quota 与 /usage 均正常展示 Agy 的 Gemini / 3P 额度与套餐
+                await b.update(message("/quota"))
+                q_visible = tg.visible(tg.counter)
+                self.assertIn("Agy 账户额度", q_visible)
+                self.assertIn("套餐 Google AI Pro", q_visible)
+                self.assertIn("Gemini 5h 额度", q_visible)
+                self.assertIn("剩 94%", q_visible)
+                self.assertIn("Gemini 周额度", q_visible)
+                self.assertIn("剩 73%", q_visible)
+                self.assertIn("3P 5h 额度", q_visible)
+                self.assertIn("剩 100%", q_visible)
+                self.assertIn("3P 周额度", q_visible)
+                self.assertIn("剩 2%", q_visible)
+                self.assertNotIn("1970", q_visible)
+
+                await b.update(message("/usage"))
+                self.assertIn("Agy 账户额度", tg.visible(tg.counter))
+                self.assertIn("剩 94%", tg.visible(tg.counter))
+
+                # 2. /menu 控制台展示紧凑额度行与“账户额度”快捷按钮
+                await b.update(message("/menu"))
+                menu_card = tg.counter
+                menu_visible = tg.visible(menu_card)
+                self.assertIn("Gemini 5h 剩 94%", menu_visible)
+                self.assertIn("3P 周 剩 2%", menu_visible)
+                self.assertIn("账户额度", str(tg.messages[menu_card]["reply_markup"]))
+
+                # 3. 执行一轮任务：运行卡与完成报告均展示真实 Agy 额度
+                await b.update(message("查一下额度"))
+                self.assertIn("Gemini 5h 剩 94%", tg.visible(b.run.card))
+                await until(lambda: b.run is None, 6)
+                report_text = tg.visible(tg.counter)
+                self.assertIn("Agy 执行完成。", report_text)
+                self.assertIn("Gemini 5h 剩 94%", report_text)
+                self.assertIn("3P 周 剩 2%", report_text)
+            finally:
+                await b.shutdown()
+                st.db.close()
+
+    async def test_agy_runtime_live_usage_and_multi_turn_accumulation(self):
+        """验证真实 Agy 协议流：运行中 usage_update 仅含 used/size 时运行卡实时显示用量与上下文，且多轮累计准确。"""
+        live_acp_script = r'''
+import json, sys
+
+SID = "agy-live-001"
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": SID,
+                "models": {"currentModelId": "gemini-4-neon-high", "availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]},
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": SID, "update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}},
+        })
+    elif method == "session/prompt":
+        turn += 1
+        prompt_text = ((params.get("prompt") or [{}])[0]).get("text", "")
+        if turn == 1:
+            # 模拟真实 agy：第一步只发 used/size，再发工具节点，再发第二步 used/size
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "usage_update", "used": 10486, "size": 1048576}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "read", "title": "pyproject.toml"}},
+            })
+            if "PAUSE_MID_TURN" in prompt_text:
+                import time
+                time.sleep(1.0)
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "kind": "read", "status": "completed"}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "usage_update", "used": 10820, "size": 1048576}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "第一轮完成"}}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 12807, "outputTokens": 158, "cachedReadTokens": 8341, "cachedWriteTokens": 0, "totalTokens": 21306},
+                },
+            })
+        else:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "usage_update", "used": 10903, "size": 1048576}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "第二轮完成"}}},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 2181, "outputTokens": 13, "cachedReadTokens": 8709, "cachedWriteTokens": 0, "totalTokens": 10903},
+                },
+            })
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "demo"
+            root.mkdir()
+            script = base / "live_acp.py"
+            script.write_text(live_acp_script)
+            wrapper = base / "agy-live"
+            wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n")
+            wrapper.chmod(0o755)
+            p = Project("demo", root, base / "pi_sessions")
+            cfg = Config(
+                123,
+                "pi",
+                base / "state",
+                base / "agent",
+                {"demo": p},
+                backend="agy",
+                backends=("agy",),
+                agy=str(wrapper),
+                agy_home=base / "agy_home",
+            )
+            st = State(cfg.state)
+            tg = FakeTelegram()
+            b = Bridge(cfg, st, tg, FakePi, codex_factory=Codex, agy_factory=Agy)
+            try:
+                # 1. 第一轮运行中应实时刷新 token 用量与上下文占用（不再一直显示“未上报”）
+                await b.update(message("PAUSE_MID_TURN 测试实时用量"))
+                await until(
+                    lambda: b.run is not None
+                    and "10.5k tokens" in tg.visible(b.run.card)
+                    and "10.5k/1.05M" in tg.visible(b.run.card),
+                    4,
+                )
+                mid_visible = tg.visible(b.run.card)
+                self.assertIn("用量 10.5k tokens", mid_visible)
+                self.assertIn("上下文 1% (10.5k/1.05M)", mid_visible)
+
+                await until(lambda: b.run is None, 6)
+                r1 = tg.visible(tg.counter)
+                self.assertIn("第一轮完成", r1)
+                self.assertIn("21.3k", r1)
+
+                # 2. /context 应保留最新上下文占用与会话累计 tokens
+                await b.update(message("/context"))
+                ctx_visible = tg.visible(tg.counter)
+                self.assertIn("10,820 / 1,048,576", ctx_visible)
+                self.assertIn("21,306", ctx_visible)
+
+                # 3. 第二轮的 per-turn usage 应正确累加，本轮为 10.9k（不会因减基线归零），会话累计为 32.2k
+                await b.update(message("第二轮"))
+                await until(lambda: b.run is None, 6)
+                r2 = tg.visible(tg.counter)
+                self.assertIn("第二轮完成", r2)
+                self.assertIn("10.9k", r2)
+                self.assertIn("32,209", r2)
+            finally:
+                await b.shutdown()
+                st.db.close()
+
+
 class RealAgyCliSmokeTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
     def test_doctor_supports_agy_only_config(self):
@@ -504,3 +851,20 @@ path = "{root}"
             proc.stdin.close()
             proc.terminate()
             await proc.wait()
+
+    @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
+    def test_real_agy_cli_quota_probe(self):
+        res = probe_agy_cli_quota("agy", total_timeout=12.0)
+        if not res.get("ok") and res.get("reason") == "auth":
+            self.skipTest("Agy CLI 未登录")
+        self.assertTrue(res.get("ok"), f"Agy 额度探测失败: {res}")
+        formatted = format_agy_quota_buckets(
+            res["quota"],
+            plan_tier=res.get("plan_tier", ""),
+        )
+        self.assertIsNotNone(formatted)
+        self.assertTrue(formatted["windows"])
+        summary = quota_summary(formatted)
+        self.assertIsNotNone(summary)
+        self.assertTrue(summary["compact_line"])
+        self.assertTrue(summary["rows"])

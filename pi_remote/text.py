@@ -387,7 +387,7 @@ def format_reset_time(ts, *, now=None) -> str:
 
 
 def quota_summary(quota, *, now=None) -> dict | None:
-    """将 Codex 账户额度结构格式化为控制台与详情面板可用的统一摘要。"""
+    """将 Codex / Agy 账户额度结构格式化为控制台与详情面板可用的统一摘要。"""
     if not isinstance(quota, dict):
         return None
     windows = quota.get("windows") or []
