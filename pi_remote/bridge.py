@@ -1069,23 +1069,58 @@ class Bridge:
             await self.connect(s.project, s)
             return await self.home(mid, "已在原会话继续，直接发下一句即可。")
         if op == "projects":
-            if len(self.cfg.backends) > 1:
-                rows = [
+            page = int(arg) if type(arg) is int and arg >= 0 else 0
+            names = list(self.cfg.projects.keys())
+            opts, page, pages = paginate(names, page, 8)
+            multi = len(self.cfg.backends) > 1
+            start_idx = page * 8 + 1
+            lines = [
+                f"在哪个项目新建任务？"
+                + (f"　{page + 1}/{pages}" if pages > 1 else "")
+            ]
+            rows = []
+            for offset, n in enumerate(opts):
+                idx = start_idx + offset
+                lines.append(f"{idx}. {n}")
+                rows.append(
                     [
                         B(
-                            f"{n} · {backend_label(bname)}",
-                            "new",
-                            (n, bname),
+                            f"{idx}. {n}",
+                            "pick_project" if multi else "new",
+                            n,
                         )
-                        for bname in self.cfg.backends
                     ]
-                    for n in self.cfg.projects
+                )
+            nav = []
+            if page:
+                nav.append(B("‹ 上一页", "projects", page - 1))
+            if page + 1 < pages:
+                nav.append(B("下一页 ›", "projects", page + 1))
+            if nav:
+                rows.append(nav)
+            rows.append([B("返回", "home")])
+            return await self.panel("\n".join(lines), rows, mid)
+        if op == "pick_project":
+            pname = str(arg or "")
+            if pname not in self.cfg.projects:
+                raise Refused("项目未在配置中登记。")
+            proj = self.cfg.projects[pname]
+            default_b = proj.backend or self.backend_name
+            rows = [
+                [
+                    B(
+                        backend_label(bname) + ("（默认）" if bname == default_b else ""),
+                        "new",
+                        (pname, bname),
+                        "primary" if bname == default_b else None,
+                    )
                 ]
-            else:
-                rows = [[B(n, "new", n)] for n in self.cfg.projects]
+                for bname in self.cfg.backends
+            ]
+            rows.append([B("返回项目", "projects"), B("控制台", "home")])
             return await self.panel(
-                "在哪个项目新建任务？",
-                rows + [[B("返回", "home")]],
+                f"新建任务 · {pname}\n请选择要使用的服务：",
+                rows,
                 mid,
             )
         if op == "new":

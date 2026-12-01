@@ -392,6 +392,51 @@ class AgyProtocolAndTripleBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.update(message("/release"))
         self.assertTrue(self.st.released(item))
 
+    async def test_new_project_picker_shows_one_project_per_row_and_full_long_name(self):
+        long_name = "my-very-long-workspace-project-name-38ch"
+        long_root = self.base / long_name
+        long_root.mkdir()
+        long_proj = Project(long_name, long_root, self.base / "pi_sessions_long")
+        cfg = Config(
+            123,
+            "pi",
+            self.base / "state2",
+            self.base / "agent2",
+            {"demo": self.p, long_name: long_proj},
+            backend="codex",
+            backends=("pi", "codex", "agy"),
+            agy=str(self.wrapper),
+            agy_home=self.agy_home,
+        )
+        st = State(cfg.state)
+        self.addCleanup(st.db.close)
+        tg = FakeTelegram()
+        b = Bridge(cfg, st, tg, FakePi, codex_factory=Codex, agy_factory=Agy)
+        self.addAsyncCleanup(b.shutdown)
+
+        await b.update(message("/new"))
+        proj_card = tg.counter
+        visible = tg.visible(proj_card)
+        self.assertIn(long_name, visible)
+        kb = tg.messages[proj_card]["reply_markup"]["inline_keyboard"]
+        # 一行一个项目名（2 个项目 + 1 个返回按钮行）
+        self.assertEqual(len(kb), 3)
+        self.assertEqual(len(kb[0]), 1)
+        self.assertEqual(len(kb[1]), 1)
+        self.assertIn(long_name, kb[1][0]["text"])
+
+        # 点选长项目后进入服务选择页（一行一个服务，完整展示项目名）
+        await b.update(click(tg.button(proj_card, long_name), proj_card))
+        self.assertIn(long_name, tg.visible(proj_card))
+        svc_kb = tg.messages[proj_card]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(svc_kb), 4)  # Pi, Codex, Agy 各一行 + 返回行
+        self.assertEqual(len(svc_kb[0]), 1)
+        self.assertEqual(len(svc_kb[1]), 1)
+        self.assertEqual(len(svc_kb[2]), 1)
+        await b.update(click(tg.button(proj_card, "Agy"), proj_card))
+        self.assertEqual(b.project.name, long_name)
+        self.assertEqual(b._active_backend_name(), "agy")
+
 
 class RealAgyCliSmokeTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
