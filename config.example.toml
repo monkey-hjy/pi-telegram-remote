@@ -5,10 +5,10 @@ bot_token = ""
 # 也兼容旧版单人写法 owner_id = 123456789，以及 [telegram] 分组写法。
 allowed_user_ids = [123456789]
 
-# 默认启动引擎："pi" 或 "codex"
+# 默认启动引擎："pi"、"codex" 或 "agy"
 backend = "pi"
-# 如需同时在手机上切换 Pi 与 Codex，取消下面注释并配置对应 CLI 与目录：
-# backends = ["pi", "codex"]
+# 如需同时在手机上切换 Pi、Codex 与 Agy，取消下面注释并配置对应 CLI 与目录：
+# backends = ["pi", "codex", "agy"]
 
 pi_bin = "pi"
 state_dir = "~/.local/state/pi-telegram-remote"
@@ -29,6 +29,13 @@ live_preview = false
 # home = "~/.codex"
 # approval_policy = "never"        # 可选：untrusted | on-failure | on-request | never
 # sandbox = "danger-full-access"   # 可选：read-only | workspace-write | danger-full-access
+# extra_args = []
+
+# 可选：Antigravity CLI (agy) 配置（启用 [agy] 或配置 backends = [..., "agy"] 后可用）
+# [agy]
+# bin = "agy"
+# home = "~/.gemini/antigravity-cli"
+# skip_permissions = true
 # extra_args = []
 
 [[projects]]

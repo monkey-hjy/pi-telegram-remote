@@ -645,6 +645,8 @@ def report(
     session,
     milestones=(),
     ctx=None,
+    quota=None,
+    show_quota=False,
 ):
     # 严禁输出模型内部思考、公开思考摘要或未脱敏密钥；仅保留可观察事实与重要执行节点。
     label = {
@@ -689,6 +691,11 @@ def report(
     summary_parts = [f"用时 {elapsed}", f"{turns} 轮", token_label]
     if ctx:
         summary_parts.append(f"上下文 {ctx['compact_line']}")
+    if show_quota:
+        if isinstance(quota, dict) and quota.get("compact_line"):
+            summary_parts.append(quota["compact_line"])
+        else:
+            summary_parts.append("5h 未上报 · 周 未上报")
     yield footer(" · ".join(summary_parts))
     if ctx and ctx.get("high"):
         yield blockquote(
@@ -708,6 +715,11 @@ def report(
     ]
     if ctx:
         rows.append(("上下文用量", ctx["detail_line"]))
+    if show_quota:
+        if isinstance(quota, dict) and quota.get("rows"):
+            rows.extend(quota["rows"])
+        else:
+            rows.extend([("5h 额度", "未上报"), ("周额度", "未上报")])
     if waited and waited != "00:00":
         rows.append(("等待审批", waited))
     yield details("用量与耗时", [grid(("指标", "数值"), rows)])

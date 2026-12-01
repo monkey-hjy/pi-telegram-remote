@@ -22,6 +22,8 @@ class BackendCapabilities:
     supports_session_name: bool = True
     supports_steer: bool = True
     supports_account_quota: bool = False
+    supports_quota_display: bool = False
+    supports_compact: bool = True
 
 
 PI_CAPABILITIES = BackendCapabilities(
@@ -32,6 +34,8 @@ PI_CAPABILITIES = BackendCapabilities(
     supports_session_name=True,
     supports_steer=True,
     supports_account_quota=False,
+    supports_quota_display=False,
+    supports_compact=True,
 )
 
 
@@ -43,7 +47,28 @@ CODEX_CAPABILITIES = BackendCapabilities(
     supports_session_name=True,
     supports_steer=True,
     supports_account_quota=True,
+    supports_quota_display=True,
+    supports_compact=True,
 )
+
+
+AGY_CAPABILITIES = BackendCapabilities(
+    name="agy",
+    label="Agy",
+    supports_auto_compaction_toggle=False,
+    supports_compact_cancel=False,
+    supports_session_name=False,
+    supports_steer=False,
+    supports_account_quota=True,
+    supports_quota_display=True,
+    supports_compact=False,
+)
+
+BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy"}
+
+
+def backend_label(name: str) -> str:
+    return BACKEND_LABELS.get(name, name)
 
 
 def model_key(m):

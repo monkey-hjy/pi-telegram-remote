@@ -9,18 +9,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import presentation
+from .agy import Agy
 from .backend import (
+    AGY_CAPABILITIES,
     CODEX_CAPABILITIES,
     PI_CAPABILITIES,
     PiBackend,
+    backend_label,
     model_key,
     model_label,
 )
 from .codex import Codex
-from .config import Refused
+from .config import BACKEND_ALIASES, Refused
 from .rich import payload
 from .rpc import Pi
-from .sessions import Catalog, inspect, inspect_codex
+from .sessions import Catalog, inspect, inspect_agy, inspect_codex
 from .telegram import TelegramError
 from .text import (
     TOOL_LABELS,
@@ -155,6 +158,7 @@ class Run:
     dirty: bool = False
     context_usage: dict | None = None
     usage_baseline: dict = field(default_factory=dict)
+    quota: dict | None = None
 
     def add_milestone(
         self,
@@ -199,13 +203,23 @@ class Run:
 
 
 class Bridge:
-    def __init__(self, cfg, state, tg, pi_factory=Pi, *, codex_factory=Codex):
+    def __init__(
+        self,
+        cfg,
+        state,
+        tg,
+        pi_factory=Pi,
+        *,
+        codex_factory=Codex,
+        agy_factory=Agy,
+    ):
         self.cfg = cfg
         self.db = state
         self.tg = tg
         self.ui = Panels(tg)
         self.make_pi = pi_factory
         self.make_codex = codex_factory
+        self.make_agy = agy_factory
         self.project = cfg.projects.get(state.get("project")) or next(
             iter(cfg.projects.values())
         )
@@ -224,6 +238,7 @@ class Bridge:
         self.sid = None
         self.info = {}
         self.stats = {}
+        self.quota_cache = None
         self.compacted_estimate = None
         self.recent_nodes = []
         self.file = None
@@ -262,7 +277,11 @@ class Bridge:
     def _backend_caps(self):
         if self.backend:
             return self.backend.capabilities
-        return CODEX_CAPABILITIES if self.backend_name == "codex" else PI_CAPABILITIES
+        if self.backend_name == "codex":
+            return CODEX_CAPABILITIES
+        if self.backend_name == "agy":
+            return AGY_CAPABILITIES
+        return PI_CAPABILITIES
 
     def _backend_label(self) -> str:
         return self._backend_caps().label
@@ -270,6 +289,8 @@ class Bridge:
     def _new_backend(self, backend_name: str):
         if backend_name == "codex":
             return self.make_codex()
+        if backend_name == "agy":
+            return self.make_agy()
         return PiBackend(self.make_pi())
 
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
@@ -294,6 +315,23 @@ class Bridge:
             usage = self.stats.get("contextUsage")
         return context_summary(usage, estimated_after=self.compacted_estimate)
 
+    def _inspect_saved(self, project, file, backend_name, *, sid="", title=""):
+        if backend_name == "codex":
+            return inspect_codex(project, file, self.cfg.codex_home)
+        if backend_name == "agy":
+            if not file.exists():
+                cached = self.catalog.agy_cache.get((project.name, sid))
+                if cached and cached.file == file:
+                    return cached
+            return inspect_agy(
+                project,
+                file,
+                self.cfg.agy_home,
+                sid=sid,
+                title=title or self.info.get("sessionName") or "",
+            )
+        return inspect(project, file)
+
     def _session_nodes(self, limit=18, *, key_only=False):
         if self.run:
             if self.run.milestones:
@@ -308,10 +346,11 @@ class Bridge:
             return list(self.run.nodes)[-limit:]
         if self.file and self.file.exists():
             with suppress(Refused, OSError, ValueError):
-                saved = (
-                    inspect_codex(self.project, self.file, self.cfg.codex_home)
-                    if self._active_backend_name() == "codex"
-                    else inspect(self.project, self.file)
+                saved = self._inspect_saved(
+                    self.project,
+                    self.file,
+                    self._active_backend_name(),
+                    sid=self.sid or "",
                 )
                 if saved.nodes:
                     return list(saved.nodes)[-limit:]
@@ -335,11 +374,12 @@ class Bridge:
                 closed = await self.backend.close()
                 if clean_exit and not (safe and closed):
                     raise Refused(f"{label} 未确认正常退出，未自动交接；请先核实历史。")
-                if safe and closed and self.file and self.file.exists():
-                    item = (
-                        inspect_codex(self.project, self.file, self.cfg.codex_home)
-                        if active_name == "codex"
-                        else inspect(self.project, self.file)
+                if safe and closed and self.file and (self.file.exists() or active_name == "agy"):
+                    item = self._inspect_saved(
+                        self.project,
+                        self.file,
+                        active_name,
+                        sid=self.sid or "",
                     )
                     if item.sid == self.sid:
                         self.db.grant(item)
@@ -349,6 +389,7 @@ class Bridge:
             self.backend = self.lease = self.file = self.sid = None
             self.info = {}
             self.stats = {}
+            self.quota_cache = None
             self.compacted_estimate = None
             self.recent_nodes = []
             self.epoch += 1
@@ -378,10 +419,12 @@ class Bridge:
         if target_backend not in self.cfg.backends:
             raise Refused(f"当前配置未启用 {target_backend} 后端。")
         if item:
-            current = (
-                inspect_codex(project, item.file, self.cfg.codex_home)
-                if target_backend == "codex"
-                else inspect(project, item.file)
+            current = self._inspect_saved(
+                project,
+                item.file,
+                target_backend,
+                sid=item.sid,
+                title=item.title,
             )
             if (current.sid, current.signature) != (item.sid, item.signature):
                 raise Refused("会话已经变化，请重新预览。")
@@ -395,10 +438,12 @@ class Bridge:
         sid = item.sid if item else str(uuid.uuid4())
         try:
             if item:
-                current = (
-                    inspect_codex(project, item.file, self.cfg.codex_home)
-                    if target_backend == "codex"
-                    else inspect(project, item.file)
+                current = self._inspect_saved(
+                    project,
+                    item.file,
+                    target_backend,
+                    sid=item.sid,
+                    title=item.title,
                 )
                 if (current.sid, current.signature) != (item.sid, item.signature):
                     raise Refused("接手前会话已改变，请重新预览。")
@@ -416,10 +461,16 @@ class Bridge:
         self.project = project
         self.info = data
         self.stats = {}
+        self.quota_cache = None
         self.compacted_estimate = None
         self.recent_nodes = list(item.nodes[-8:]) if item else []
         sfile = data.get("sessionFile") or ""
-        self.file = Path(sfile) if sfile else None
+        if sfile:
+            self.file = Path(sfile)
+        elif target_backend == "agy":
+            self.file = self.catalog._agy_file(self.cfg, self.sid)
+        else:
+            self.file = None
         self.db.set("project", project.name)
         self.db.set("backend", target_backend)
         await self.refresh_stats()
@@ -480,9 +531,13 @@ class Bridge:
             backend_label=label,
             quota=quota,
         )
+        caps = self._backend_caps()
+        second_row = [B("上下文用量", "context")]
+        if caps.supports_compact:
+            second_row.append(B("压缩上下文", "compact"))
         rows = [
             [B("模型", "models"), B("推理强度", "levels")],
-            [B("上下文用量", "context"), B("压缩上下文", "compact")],
+            second_row,
             [B("历史任务", "history"), B("会话节点", "nodes")],
             [B("新建任务", "projects"), B("任务改名", "rename")],
             [B("最近答复", "last"), B("释放给电脑", "release")],
@@ -503,21 +558,27 @@ class Bridge:
             return None
         with suppress(Refused, OSError):
             raw = await self.backend.get_account_quota(refresh=refresh)
-            return quota_summary(raw)
-        return None
+            q = quota_summary(raw)
+            if q is not None:
+                self.quota_cache = q
+            return q
+        return self.quota_cache
 
     async def quota_view(self, mid=None):
-        if self._active_backend_name() != "codex":
-            if "codex" in self.cfg.backends:
-                raise Refused("当前引擎不是 Codex；请先发 /backend codex 切换后再查看账户额度。")
-            raise Refused("当前配置未启用 Codex，不支持读取账户额度。")
+        if not self._backend_caps().supports_quota_display:
+            enabled = [b for b in ("codex", "agy") if b in self.cfg.backends]
+            if enabled:
+                hint = " / ".join(f"/backend {b}" for b in enabled)
+                raise Refused(f"当前引擎不支持 5h / 周额度；请先发 {hint} 切换后再查看。")
+            raise Refused("当前配置未启用 Codex / Agy，不支持读取账户额度。")
         await self.ensure()
         quota = await self.current_quota(refresh=True)
-        lines = [f"Codex 账户额度 · {self.project.name}"]
+        label = self._backend_label()
+        lines = [f"{label} 账户额度 · {self.project.name}"]
         if not quota:
-            lines.append("暂无额度信息。")
+            lines.extend(["5h 额度：未上报", "周额度：未上报"])
         elif quota.get("error") and not quota.get("rows"):
-            lines.append(quota["error"])
+            lines.extend(["5h 额度：未上报", "周额度：未上报", quota["error"]])
         else:
             if quota.get("plan"):
                 lines.append(f"套餐：{quota['plan']}")
@@ -525,7 +586,7 @@ class Bridge:
                 lines.append(f"{k}：{v}")
         blocks = presentation.quota_panel_blocks(
             project=self.project.name,
-            backend_label=self._backend_label(),
+            backend_label=label,
             quota=quota,
         )
         return await self.panel(
@@ -598,7 +659,9 @@ class Bridge:
             note=note,
             quota=quota,
         )
-        top_row = [B("立即压缩上下文", "compact", style="primary"), B("刷新", "context")]
+        top_row = [B("刷新", "context")]
+        if caps.supports_compact:
+            top_row.insert(0, B("立即压缩上下文", "compact", style="primary"))
         if caps.supports_account_quota:
             top_row.append(B("账户额度", "quota"))
         rows = [top_row]
@@ -656,6 +719,8 @@ class Bridge:
         )
 
     async def start_compact(self, instructions=""):
+        if not self._backend_caps().supports_compact:
+            raise Refused(f"{self._backend_label()} 暂不支持手动压缩上下文。")
         if self.run:
             raise Refused("当前有任务运行中，请先等待完成或发送 /stop 后再压缩上下文。")
         if self.compacting:
@@ -861,15 +926,20 @@ class Bridge:
         await self.refresh_stats()
 
     async def history(self, q="", page=0, mid=None):
-        found = await asyncio.to_thread(
-            self.catalog.list, self.cfg.projects.values(), q, cfg=self.cfg
-        )
+        if "agy" in self.cfg.backends:
+            found = await self.catalog.list_async(
+                self.cfg.projects.values(), q, cfg=self.cfg
+            )
+        else:
+            found = await asyncio.to_thread(
+                self.catalog.list, self.cfg.projects.values(), q, cfg=self.cfg
+            )
         multi = len(self.cfg.backends) > 1
         opts, page, pages = paginate(found, page, 5)
         rows = []
         lines = [f"历史任务　·　{len(found)} 条　{page + 1}/{pages}"]
         for n, s in enumerate(opts, 1):
-            tag = f" [{ 'Codex' if s.backend == 'codex' else 'Pi' }]" if multi else ""
+            tag = f" [{backend_label(s.backend)}]" if multi else ""
             lines.append(
                 f"{n}. {s.title}　·　{s.project.name}{tag}\n{stamp(s.modified)}　{brief(s.last, 55)}"
             )
@@ -899,11 +969,11 @@ class Bridge:
             name, file, sid = arg
             backend = "pi"
         proj = self.cfg.projects[name]
-        item = (
-            inspect_codex(proj, file, self.cfg.codex_home)
-            if backend == "codex"
-            else inspect(proj, file)
-        )
+        if backend == "agy":
+            cached = self.catalog.agy_cache.get((name, sid))
+            if cached:
+                return cached
+        item = self._inspect_saved(proj, file, backend, sid=sid)
         if item.sid != sid:
             raise Refused("记录已改变，请重新查找。")
         return item
@@ -919,7 +989,7 @@ class Bridge:
             status = "项目正被占用，只读预览"
         else:
             status = "已交接，可继续" if self.db.released(s) else "未确认释放，只读预览"
-        tag = f" · {'Codex' if s.backend == 'codex' else 'Pi'}" if len(self.cfg.backends) > 1 else ""
+        tag = f" · {backend_label(s.backend)}" if len(self.cfg.backends) > 1 else ""
         return await self.panel(
             f"{s.title}\n{s.project.name}{tag} · {stamp(s.modified)} · {status}\n\n"
             + ("\n".join(s.nodes[-10:]) or "暂无节点"),
@@ -931,18 +1001,19 @@ class Bridge:
         )
 
     async def switch_backend(self, target_backend, mid=None):
-        if target_backend not in self.cfg.backends:
+        norm = BACKEND_ALIASES.get(target_backend, target_backend)
+        if norm not in self.cfg.backends:
             raise Refused(f"当前配置未启用 {target_backend} 后端。")
         if self.run:
             raise Refused("任务运行中，请先停止后再切换引擎。")
         if self.compacting:
             raise Refused("正在压缩上下文，请等待完成再切换引擎。")
-        if self.backend and self._active_backend_name() == target_backend:
+        if self.backend and self._active_backend_name() == norm:
             return await self.home(mid)
         await self.release()
-        self.backend_name = target_backend
-        self.db.set("backend", target_backend)
-        label = "Codex" if target_backend == "codex" else "Pi"
+        self.backend_name = norm
+        self.db.set("backend", norm)
+        label = backend_label(norm)
         return await self.home(mid, f"已切换到 {label} 引擎，发消息即可新建会话。")
 
     async def action(self, b, mid):
@@ -957,7 +1028,7 @@ class Bridge:
                 [
                     B(
                         ("✓ " if name == self._active_backend_name() else "")
-                        + ("Codex" if name == "codex" else "Pi"),
+                        + backend_label(name),
                         "set_backend",
                         name,
                     )
@@ -1002,7 +1073,7 @@ class Bridge:
                 rows = [
                     [
                         B(
-                            f"{n} · {'Codex' if bname == 'codex' else 'Pi'}",
+                            f"{n} · {backend_label(bname)}",
                             "new",
                             (n, bname),
                         )
@@ -1155,9 +1226,10 @@ class Bridge:
                     "richcheck": "验证 Telegram 原生富消息",
                 }
                 if len(self.cfg.backends) > 1:
-                    commands["backend"] = "切换执行引擎（Pi / Codex）"
-                if "codex" in self.cfg.backends:
-                    commands["quota"] = "查看 Codex 账户额度（5h / 周）"
+                    labels = " / ".join(backend_label(b) for b in self.cfg.backends)
+                    commands["backend"] = f"切换执行引擎（{labels}）"
+                if "codex" in self.cfg.backends or "agy" in self.cfg.backends:
+                    commands["quota"] = "查看账户额度（5h / 周）"
                 with suppress(TelegramError):
                     await self.tg.call(
                         "setMyCommands",
@@ -1258,6 +1330,12 @@ class Bridge:
         ctx = self.current_context(r)
         if ctx:
             stats_parts.append(f"上下文 {ctx['compact_line']}")
+        if self._backend_caps().supports_quota_display:
+            q = r.quota or self.quota_cache
+            if isinstance(q, dict) and q.get("compact_line"):
+                stats_parts.append(f"额度 {q['compact_line']}")
+            else:
+                stats_parts.append("额度 5h 未上报 · 周 未上报")
         stats_line = " · ".join(stats_parts)
         progress_info = None
         if r.progress:
@@ -1315,16 +1393,14 @@ class Bridge:
             )
         r.last_rendered = time.monotonic()
         r.dirty = False
+        run_btns = [B("查看节点", "run_nodes", r.id)]
+        if self._backend_caps().supports_steer:
+            run_btns.append(B("纠正方向", "steer", r.id))
+        run_btns.append(B("停止", "stop", r.id, "danger"))
         return await self.ui.show(
             self.epoch,
             fallback,
-            [
-                [
-                    B("查看节点", "run_nodes", r.id),
-                    B("纠正方向", "steer", r.id),
-                    B("停止", "stop", r.id, "danger"),
-                ]
-            ],
+            [run_btns],
             r.card or None,
             blocks=blocks,
         )
@@ -1357,6 +1433,11 @@ class Bridge:
                 for k in ("input", "output", "cacheRead", "cacheWrite", "total")
                 if type(raw_tok.get(k)) is int
             }
+        initial_quota = None
+        if self._backend_caps().supports_quota_display:
+            initial_quota = await self.current_quota(
+                refresh=(self.quota_cache is None)
+            )
         r = Run(
             secrets.token_hex(10),
             brief(name, 80),
@@ -1364,6 +1445,7 @@ class Bridge:
             preview=self.cfg.preview and not self.simple,
             model=model_label(model_key(self.info.get("model"))),
             usage_baseline=base_tokens,
+            quota=initial_quota,
         )
         r.card = await self.show_run(r)
         self.db.start(r.id, self.project.name, self.sid, r.card, scope=self.scope)
@@ -1488,6 +1570,9 @@ class Bridge:
                             await self.show_run(r)
                     elif kind == "preview":
                         r.draft = (r.draft + str(e.get("text", "")))[:9000]
+                    elif kind == "quota_updated":
+                        r.quota = await self.current_quota(refresh=False)
+                        await self.maybe_refresh_run(r)
                     elif kind == "usage_updated":
                         cu = e.get("contextUsage")
                         if isinstance(cu, dict):
@@ -1848,6 +1933,12 @@ class Bridge:
             self.recent_nodes.extend(m["display"] for m in picked)
             self.recent_nodes = self.recent_nodes[-36:]
         ctx = self.current_context(r if not stats.get("contextUsage") else None)
+        caps = self._backend_caps()
+        quota = r.quota or self.quota_cache
+        if with_stats and caps.supports_quota_display and self.backend and not self.backend.dead:
+            refreshed = await self.current_quota(refresh=True)
+            if refreshed is not None:
+                quota = refreshed
         blocks = presentation.report(
             status=status,
             title=r.title,
@@ -1862,6 +1953,8 @@ class Bridge:
             session=stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {},
             milestones=r.milestones,
             ctx=ctx,
+            quota=quota,
+            show_quota=caps.supports_quota_display,
         )
         try:
             await self.tg.send_blocks(blocks)

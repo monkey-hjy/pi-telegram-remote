@@ -1,10 +1,10 @@
 # pi-telegram-remote
 
-通过 Telegram 私聊，把同一台服务器上的 **Pi Coding Agent** 与 **Codex CLI** 会话接到手机上（支持单引擎或双引擎实时切换）。找任务、切项目、选模型和调推理强度都能点按钮；权限规则与 Takopi 保持一致——**桥接层不做工具拦截与文件审批，只要底层 Agent 能执行的操作，在 Bot 里都可以直接执行**。
+通过 Telegram 私聊，把同一台服务器上的 **Pi Coding Agent**、**Codex CLI** 与 **Antigravity CLI (`agy`)** 会话接到手机上（支持单引擎或多引擎实时切换）。找任务、切项目、选模型和调推理强度都能点按钮；权限规则与 Takopi 保持一致——**桥接层不做工具拦截与文件审批，只要底层 Agent 能执行的操作，在 Bot 里都可以直接执行**。
 
 ## 首次运行
 
-需要 Python **3.11+**、可运行并配置好模型的 **Pi Coding Agent** 和/或 **Codex CLI**（`codex app-server --stdio`），以及可以出站访问 Telegram Bot API 的网络。不需要公网入站端口。桥接代码只依赖 Python 标准库；Pi 轻量桥接扩展仅用于转发公开思考摘要和 RPC 就绪握手，Codex 直接通过官方 `app-server` JSON-RPC 2.0 协议接入。已用 Pi **1.1.0** 与 Codex **0.165.0** 验证。
+需要 Python **3.11+**、可运行并配置好模型的 **Pi Coding Agent**、**Codex CLI**（`codex app-server --stdio`）和/或 **Antigravity CLI**（`agy acp --stdio`），以及可以出站访问 Telegram Bot API 的网络。不需要公网入站端口。桥接代码只依赖 Python 标准库；Pi 轻量桥接扩展仅用于转发公开思考摘要和 RPC 就绪握手，Codex 与 Agy 分别通过官方 `app-server` 和 ACP JSON-RPC 2.0 协议接入。已用 Pi **1.1.0**、Codex **0.165.0** 与 Agy **1.5.16** 验证。
 
 **在 Mac 上试跑：** 准备好本机的 `config.toml`（填写 `bot_token` 和允许私聊的个人数字 ID `allowed_user_ids`，不是 Bot 的 ID），从终端执行 `./start-mac.command`，或在 Finder 双击该文件。配置文件已填 `bot_token` 时直接启动；留空时才回退读取环境变量 `TELEGRAM_BOT_TOKEN` 或提示终端输入。看到 `已验证 @...` 后，在手机私聊对应机器人，发 `/start`。如果配置的是仓库内的 `examples/mac-smoke` 试跑项目，可试「读取验收样例.md，把三项结果用表格发给我」。前台试跑时保持终端打开，按 `Ctrl+C` 停止。不要与 Takopi 或其他接收消息的服务同时使用一个 Bot。
 
@@ -59,7 +59,7 @@ python3 -m pi_remote desktop demo 会话ID                # 接续手机已经�
 | 操作 | 效果 |
 |---|---|
 | 模型 / 推理强度 | 从当前引擎实时取选项；常用在前，支持翻页。运行中改设置只对下一项任务生效。 |
-| 引擎切换 / 账户额度 | 同时启用 Pi 与 Codex 时，可在控制台或用 `/backend` 切换；Codex 支持在控制台、`/context` 和 `/quota` 查看 5h/周剩余额度与重置时间。 |
+| 引擎切换 / 账户额度 | 同时启用 Pi、Codex 与 Agy 时，可在控制台或用 `/backend` 切换；Codex 与 Agy 在运行过程卡、完成报告、控制台、`/context` 与 `/quota` 中按规则展示 5h/周剩余额度与重置时间（未暴露接口或未登录时标为未上报）。 |
 | 上下文用量 / 压缩上下文 | 控制台、运行卡和完成报告直接显示上下文占比与进度条；可发 `/context` 查看详情与开关自动压缩，发 `/compact` 或 `/compact <保留重点>` 主动压缩上下文。 |
 | 历史任务 / 会话节点 | 按名称或部分名称搜索，同名按项目区分；可发 `/nodes` 或在控制台与报告中直接查看带工具目标、状态、耗时和压缩记录的重要节点，不会打断当前任务。 |
 | 新建任务 / 切项目 | 点「新建任务」选择任意已登记项目并开启新会话。 |

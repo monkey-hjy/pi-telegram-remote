@@ -293,6 +293,7 @@ class Codex:
             rl = params.get("rateLimits")
             if isinstance(rl, dict):
                 self._merge_rate_limits_update(rl)
+                self._enqueue({"type": "quota_updated"}, drop_if_full=True)
             return
         if method == "turn/started":
             turn = params.get("turn") or {}

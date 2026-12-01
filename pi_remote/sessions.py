@@ -1,5 +1,6 @@
-"""Index saved Pi and Codex JSONL files whose header matches an exact authorized cwd."""
+"""Index saved Pi, Codex, and Agy sessions whose cwd matches an exact authorized project."""
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -8,6 +9,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agy import list_agy_sessions
 from .config import Project, Refused
 from .text import brief, compact_tokens, tool_desc, visible_content
 
@@ -335,11 +337,85 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
     )
 
 
+def inspect_agy(
+    project: Project,
+    file: Path,
+    agy_home: Path,
+    *,
+    sid: str = "",
+    title: str = "",
+    modified: float = 0.0,
+    updated_raw: str = "",
+):
+    resolved_home = agy_home.resolve()
+    resolved_file = file.resolve(strict=False)
+    if not resolved_file.is_relative_to(resolved_home):
+        raise Refused("会话不在已授权的 Agy 会话目录。")
+    session_id = sid or file.stem
+    if not session_id:
+        raise Refused("缺少 Agy 会话标识。")
+    signature = f"agy:{session_id}:{updated_raw}"
+    mtime = modified
+    if file.exists():
+        f, _, st = _open_safe_jsonl(file)
+        with f:
+            signature = sig(st)
+            if not mtime:
+                mtime = st.st_mtime
+    return Saved(
+        project,
+        file,
+        session_id,
+        title or "Agy 会话",
+        "",
+        mtime,
+        signature,
+        (),
+        backend="agy",
+    )
+
+
 class Catalog:
     def __init__(self):
         self.cache = {}
+        self.agy_cache = {}
 
-    def list(self, projects, query="", *, cfg=None, backend=None):
+    def _agy_file(self, cfg, sid: str) -> Path:
+        conv = cfg.agy_home / "conversations" / f"{sid}.pb"
+        if conv.exists():
+            return conv
+        return cfg.agy_home / "sessions" / f"{sid}.agy"
+
+    async def list_async(self, projects, query="", *, cfg=None, backend=None):
+        projects = list(projects)
+        out = self.list(projects, query, cfg=cfg, backend=backend, include_agy_cache=False)
+        allowed_backends = set(cfg.backends) if cfg else {"pi"}
+        if backend:
+            allowed_backends &= {backend}
+        if "agy" in allowed_backends and cfg is not None:
+            rows = await list_agy_sessions(cfg, projects, query)
+            new_agy = {}
+            for row in rows:
+                p = row["project"]
+                sid = row["sid"]
+                s = inspect_agy(
+                    p,
+                    self._agy_file(cfg, sid),
+                    cfg.agy_home,
+                    sid=sid,
+                    title=row["title"],
+                    modified=row["modified"],
+                    updated_raw=row["updated_raw"],
+                )
+                new_agy[(p.name, sid)] = s
+                out.append(s)
+            if not query:
+                self.agy_cache = new_agy
+            else:
+                self.agy_cache.update(new_agy)
+        return sorted(out, key=lambda s: (-s.modified, s.project.name, str(s.file)))
+
+    def list(self, projects, query="", *, cfg=None, backend=None, include_agy_cache=True):
         projects = list(projects)
         out = []
         keep = {}
@@ -364,7 +440,12 @@ class Catalog:
 
         if "codex" in allowed_backends and cfg is not None:
             codex_sessions = cfg.codex_home / "sessions"
-            if codex_sessions.is_dir() and codex_sessions.resolve() == codex_sessions:
+            has_codex_dir = False
+            with suppress(OSError):
+                has_codex_dir = (
+                    codex_sessions.is_dir() and codex_sessions.resolve() == codex_sessions
+                )
+            if has_codex_dir:
                 proj_by_root = {p.root.resolve(): p for p in projects}
                 meta_map = _codex_db_meta(cfg.codex_home)
                 for file in codex_sessions.rglob("rollout-*.jsonl"):
@@ -396,6 +477,12 @@ class Catalog:
                     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                         continue
 
+        if include_agy_cache and "agy" in allowed_backends and self.agy_cache:
+            proj_names = {p.name for p in projects}
+            for (pname, _), s in self.agy_cache.items():
+                if pname in proj_names and query.casefold() in s.title.casefold():
+                    out.append(s)
+
         self.cache = keep
         return sorted(out, key=lambda s: (-s.modified, s.project.name, str(s.file)))
 
@@ -425,6 +512,15 @@ class Catalog:
             for s in self.list([project], cfg=cfg, backend=backend)
             if s.sid == sid
         ]
+        if not hits and cfg is not None and "agy" in cfg.backends and backend in (None, "agy"):
+            with suppress(RuntimeError):
+                hits = [
+                    s
+                    for s in asyncio.run(
+                        self.list_async([project], cfg=cfg, backend=backend)
+                    )
+                    if s.sid == sid
+                ]
         if len(hits) != 1:
             raise Refused("该项目下找不到唯一的已保存会话。")
         return hits[0]

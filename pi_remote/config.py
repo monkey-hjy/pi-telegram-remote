@@ -5,7 +5,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-VALID_BACKENDS = ("pi", "codex")
+VALID_BACKENDS = ("pi", "codex", "agy")
+BACKEND_ALIASES = {"gemini": "agy"}
 VALID_CODEX_APPROVALS = ("untrusted", "on-failure", "on-request", "never")
 VALID_CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 
@@ -41,6 +42,10 @@ class Config:
     codex_extra_args: tuple[str, ...] = ()
     codex_approval_policy: str = "never"
     codex_sandbox: str = "danger-full-access"
+    agy: str = "agy"
+    agy_home: Path = Path("~/.gemini/antigravity-cli").expanduser()
+    agy_extra_args: tuple[str, ...] = ()
+    agy_skip_permissions: bool = True
 
     @property
     def allowlist(self) -> tuple[int, ...]:
@@ -79,16 +84,19 @@ def _extra_args(data, top_key="pi_extra_args", section_key="pi"):
 def _backend_name(value, *, allow_none=False):
     if value is None and allow_none:
         return None
-    if not isinstance(value, str) or value.strip().lower() not in VALID_BACKENDS:
-        raise Refused("backend 只能是 pi 或 codex。")
-    return value.strip().lower()
+    if not isinstance(value, str):
+        raise Refused("backend 只能是 pi、codex 或 agy。")
+    norm = BACKEND_ALIASES.get(value.strip().lower(), value.strip().lower())
+    if norm not in VALID_BACKENDS:
+        raise Refused("backend 只能是 pi、codex 或 agy。")
+    return norm
 
 
 def _backends_list(data, default_backend, project_backends):
     raw = data.get("backends")
     if raw is not None:
         if not isinstance(raw, list) or not raw:
-            raise Refused("backends 必须是非空数组（可选 pi、codex）。")
+            raise Refused("backends 必须是非空数组（可选 pi、codex、agy）。")
         out = []
         for item in raw:
             name = _backend_name(item)
@@ -102,6 +110,13 @@ def _backends_list(data, default_backend, project_backends):
             or "codex_home" in data
             or "codex_extra_args" in data
         )
+        has_agy_cfg = (
+            isinstance(data.get("agy"), dict)
+            or isinstance(data.get("gemini"), dict)
+            or "agy_bin" in data
+            or "agy_home" in data
+            or "agy_extra_args" in data
+        )
         has_pi_cfg = (
             isinstance(data.get("pi"), dict)
             or "pi_bin" in data
@@ -110,6 +125,8 @@ def _backends_list(data, default_backend, project_backends):
         )
         if has_codex_cfg and "codex" not in out:
             out.append("codex")
+        if has_agy_cfg and "agy" not in out:
+            out.append("agy")
         if has_pi_cfg and "pi" not in out:
             out.append("pi")
     for b in project_backends:
@@ -183,6 +200,17 @@ def load(path):
     ).strip()
     if codex_sandbox not in VALID_CODEX_SANDBOXES:
         raise Refused("codex sandbox 模式无效。")
+    agy_section = (
+        d.get("agy")
+        if isinstance(d.get("agy"), dict)
+        else d.get("gemini")
+        if isinstance(d.get("gemini"), dict)
+        else {}
+    )
+    agy_bin = str(d.get("agy_bin") or agy_section.get("bin") or "agy").strip() or "agy"
+    agy_home = expanded(d.get("agy_home", agy_section.get("home", "~/.gemini/antigravity-cli")))
+    agy_skip_perm = agy_section.get("skip_permissions", d.get("agy_skip_permissions", True)) is not False
+    agy_extra = _extra_args(d, "agy_extra_args", "agy") or _extra_args(d, "gemini_extra_args", "gemini")
     projects = {}
     project_backends = []
     for entry in d.get("projects", []):
@@ -199,7 +227,7 @@ def load(path):
             raise Refused("项目名为空、过长或重复。")
         if not root.is_dir():
             raise Refused(f"项目 {name} 的目录不存在。")
-        if root == state or root == agent or root == codex_home:
+        if root == state or root == agent or root == codex_home or root == agy_home:
             raise Refused(f"项目 {name} 不能直接指向状态目录或 Agent 配置目录。")
         encoded = "--" + re.sub(r"[/\\:]", "-", str(root).lstrip("/")) + "--"
         sessions = expanded(entry.get("session_dir", agent / "sessions" / encoded))
@@ -208,8 +236,8 @@ def load(path):
         projects[name] = Project(name, root, sessions, backend=proj_backend)
     if not projects:
         raise Refused("需要至少配置一个项目。")
-    if overlaps(state, codex_home):
-        raise Refused("状态目录不能与 Codex 目录重叠。")
+    if overlaps(state, codex_home) or overlaps(state, agy_home):
+        raise Refused("状态目录不能与 Agent 目录重叠。")
     backends = _backends_list(d, default_backend, project_backends)
     pi_bin = str(d.get("pi_bin") or pi_section.get("bin") or "pi").strip() or "pi"
     return Config(
@@ -230,4 +258,8 @@ def load(path):
         codex_extra_args=_extra_args(d, "codex_extra_args", "codex"),
         codex_approval_policy=codex_approval,
         codex_sandbox=codex_sandbox,
+        agy=agy_bin,
+        agy_home=agy_home,
+        agy_extra_args=agy_extra,
+        agy_skip_permissions=agy_skip_perm,
     )

@@ -9,7 +9,7 @@ import sys
 import uuid
 
 from .bridge import Bridge
-from .config import Refused, load
+from .config import BACKEND_ALIASES, Refused, load
 from .rpc import REQUIRED_FLAGS
 from .sessions import Catalog
 from .state import State
@@ -17,7 +17,7 @@ from .telegram import Telegram, TelegramError
 
 
 def _run_info(argv, *, cwd=None):
-    return subprocess.run(
+    res = subprocess.run(
         argv,
         cwd=cwd,
         env={k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"},
@@ -25,7 +25,8 @@ def _run_info(argv, *, cwd=None):
         text=True,
         timeout=8,
         check=True,
-    ).stdout
+    )
+    return (res.stdout or "") + (res.stderr or "")
 
 
 def doctor(cfg):
@@ -46,6 +47,12 @@ def doctor(cfg):
             f"{ver} · app-server --stdio 就绪"
             f"（approval={cfg.codex_approval_policy}, sandbox={cfg.codex_sandbox}）"
         )
+    if "agy" in cfg.backends:
+        acp_help = _run_info([cfg.agy, "acp", "--help"], cwd=cwd)
+        if "--stdio" not in acp_help:
+            raise Refused("Agy CLI 缺少 acp --stdio 支持，请升级 Antigravity CLI。")
+        ver = _run_info([cfg.agy, "--version"], cwd=cwd).strip()
+        print(f"Agy {ver} · acp --stdio 就绪（skip_permissions={cfg.agy_skip_permissions}）")
     print(f"默认后端：{cfg.backend} · 已启用：{', '.join(cfg.backends)}")
     print(
         "项目："
@@ -58,6 +65,8 @@ def doctor(cfg):
         print("Pi 附加参数：" + " ".join(cfg.pi_extra_args))
     if "codex" in cfg.backends and cfg.codex_extra_args:
         print("Codex 附加参数：" + " ".join(cfg.codex_extra_args))
+    if "agy" in cfg.backends and cfg.agy_extra_args:
+        print("Agy 附加参数：" + " ".join(cfg.agy_extra_args))
     token_state = (
         "已在配置文件设置，未联网验证"
         if cfg.bot_token
@@ -179,6 +188,44 @@ def desktop(cfg, st, p, sid=None, *, backend=None):
                 print("没有持久化此 Codex 会话，本次未交接。")
             return
 
+        if engine == "agy":
+            env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
+            before_ids = (
+                {
+                    s.sid
+                    for s in asyncio.run(catalog.list_async([p], cfg=cfg, backend="agy"))
+                }
+                if not item
+                else set()
+            )
+            cmd = [cfg.agy]
+            if cfg.agy_skip_permissions:
+                cmd.append("--dangerously-skip-permissions")
+            cmd.extend(cfg.agy_extra_args)
+            if item:
+                print("Agy 会话 ID：" + item.sid, flush=True)
+                cmd.extend(["-r", item.sid])
+            ret = subprocess.run(
+                cmd,
+                cwd=p.root,
+                env=env,
+                pass_fds=(lease.fd,),
+                check=False,
+            ).returncode
+            if ret:
+                raise Refused("Agy 未正常退出；没有自动交接。")
+            all_agy = asyncio.run(catalog.list_async([p], cfg=cfg, backend="agy"))
+            if item:
+                matches = [s for s in all_agy if s.sid == item.sid]
+            else:
+                matches = [s for s in all_agy if s.sid not in before_ids][:1]
+            if len(matches) == 1:
+                st.grant(matches[0])
+                print(f"已释放（{matches[0].sid}），可以从手机按任务名继续。")
+            else:
+                print("没有检测到可交接的 Agy 会话，本次未交接。")
+            return
+
         if item:
             args = ["--session", str(item.file)]
         else:
@@ -226,17 +273,19 @@ def main(argv=None):
     sub.add_parser("doctor", help="离线检查环境，不调用模型")
     ls = sub.add_parser("sessions", help="本地查找历史及完整 ID")
     ls.add_argument("query", nargs="?", default="")
-    ls.add_argument("--backend", choices=("pi", "codex"), default=None)
+    ls.add_argument("--backend", choices=("pi", "codex", "agy", "gemini"), default=None)
     hand = sub.add_parser("handoff", help="确认普通终端已退出，将原会话交给手机")
     hand.add_argument("project")
     hand.add_argument("session_id")
-    hand.add_argument("--backend", choices=("pi", "codex"), default=None)
+    hand.add_argument("--backend", choices=("pi", "codex", "agy", "gemini"), default=None)
     hand.add_argument("--confirm-closed", action="store_true", required=True)
-    term = sub.add_parser("desktop", help="用互斥锁启动桌面 Pi / Codex，正常退出后自动交接")
+    term = sub.add_parser("desktop", help="用互斥锁启动桌面 Pi / Codex / Agy，正常退出后自动交接")
     term.add_argument("project")
     term.add_argument("session_id", nargs="?")
-    term.add_argument("--backend", choices=("pi", "codex"), default=None)
+    term.add_argument("--backend", choices=("pi", "codex", "agy", "gemini"), default=None)
     args = parser.parse_args(argv)
+    if getattr(args, "backend", None):
+        args.backend = BACKEND_ALIASES.get(args.backend, args.backend)
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
@@ -253,12 +302,24 @@ def main(argv=None):
         catalog = Catalog()
         try:
             if args.cmd == "sessions":
-                for s in catalog.list(
-                    cfg.projects.values(),
-                    args.query,
-                    cfg=cfg,
-                    backend=args.backend,
-                ):
+                items = (
+                    asyncio.run(
+                        catalog.list_async(
+                            cfg.projects.values(),
+                            args.query,
+                            cfg=cfg,
+                            backend=args.backend,
+                        )
+                    )
+                    if "agy" in cfg.backends and args.backend in (None, "agy")
+                    else catalog.list(
+                        cfg.projects.values(),
+                        args.query,
+                        cfg=cfg,
+                        backend=args.backend,
+                    )
+                )
+                for s in items:
                     print(f"{s.project.name}\t{s.backend}\t{s.sid}\t{s.title}")
             else:
                 if args.project not in cfg.projects:

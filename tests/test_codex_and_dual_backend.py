@@ -347,14 +347,20 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.tap(card, "high")
         self.assertEqual(self.b.info["thinkingLevel"], "high")
 
-        # 3. 发起任务，走完整 JSON-RPC 2.0 通知、反向审批拒绝、工具节点、思考摘要、用量统计
+        # 3. 发起任务，验证运行卡和结束报告均显示 5h/周余额与 Credits 余额
         await self.b.update(message("请帮我检查"))
+        running_card = self.b.run.card
+        running_visible = self.tg.visible(running_card)
+        self.assertIn("5h 剩 85% · 周 剩 72% · 余额 $12.50", running_visible)
         await until(lambda: self.b.run is None, 6)
         report_text = self.tg.visible(self.tg.counter)
         self.assertIn("已完成检查，全部通过。", report_text)
         self.assertNotIn("PRIVATE_THOUGHT", report_text)
         self.assertIn("16.6k", report_text)
         self.assertIn("3% (5.2k/200k)", report_text)
+        self.assertIn("5h 剩 85% · 周 剩 72% · 余额 $12.50", report_text)
+        self.assertIn("5h 额度", report_text)
+        self.assertIn("周额度", report_text)
 
         # 4. 上下文视图与 /quota 额度视图：展示 5h 剩 85%、周 剩 72%、Credits 余额
         await self.b.update(message("/context"))
