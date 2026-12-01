@@ -9,10 +9,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import presentation
+from .backend import (
+    CODEX_CAPABILITIES,
+    PI_CAPABILITIES,
+    PiBackend,
+    model_key,
+    model_label,
+)
+from .codex import Codex
 from .config import Refused
 from .rich import payload
 from .rpc import Pi
-from .sessions import Catalog, inspect
+from .sessions import Catalog, inspect, inspect_codex
 from .telegram import TelegramError
 from .text import (
     TOOL_LABELS,
@@ -23,6 +31,7 @@ from .text import (
     format_duration_ms,
     progress_bar,
     public_texts,
+    quota_summary,
     short_title,
     tool_desc,
     tool_label,
@@ -36,7 +45,15 @@ from .ui import Panels, paginate
 log = logging.getLogger(__name__)
 
 # 只读探测类工具默认重要度较低（执行失败时会自动提升为重要节点）
-READONLY_TOOLS = {"read", "grep", "find", "ls", "tool_search"}
+READONLY_TOOLS = {
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "tool_search",
+    "webSearch",
+    "imageView",
+}
 BRIDGE_COMMANDS = {
     "start",
     "menu",
@@ -51,6 +68,8 @@ BRIDGE_COMMANDS = {
     "context",
     "compact",
     "nodes",
+    "backend",
+    "quota",
 }
 COMPACT_REASON_LABELS = {
     "manual": "手动压缩",
@@ -66,14 +85,6 @@ def stamp(t):
 def duration(s):
     s = max(0, int(s))
     return f"{s // 60:02d}:{s % 60:02d}"
-
-
-def model_key(m):
-    return (m.get("provider", ""), m.get("id", "")) if isinstance(m, dict) else ("", "")
-
-
-def model_label(m):
-    return " / ".join(filter(None, m)) or "未选择"
 
 
 def parse_command(text, bot_username=""):
@@ -143,6 +154,7 @@ class Run:
     last_rendered: float = 0.0
     dirty: bool = False
     context_usage: dict | None = None
+    usage_baseline: dict = field(default_factory=dict)
 
     def add_milestone(
         self,
@@ -187,18 +199,28 @@ class Run:
 
 
 class Bridge:
-    def __init__(self, cfg, state, tg, pi_factory=Pi):
+    def __init__(self, cfg, state, tg, pi_factory=Pi, *, codex_factory=Codex):
         self.cfg = cfg
         self.db = state
         self.tg = tg
         self.ui = Panels(tg)
         self.make_pi = pi_factory
+        self.make_codex = codex_factory
         self.project = cfg.projects.get(state.get("project")) or next(
             iter(cfg.projects.values())
         )
+        saved_backend = state.get("backend")
+        default_backend = self.project.backend or cfg.backend
+        self.backend_name = (
+            saved_backend
+            if saved_backend in cfg.backends
+            else default_backend
+            if default_backend in cfg.backends
+            else cfg.backends[0]
+        )
         self.catalog = Catalog()
         self.epoch = 0
-        self.pi = None
+        self.backend = None
         self.sid = None
         self.info = {}
         self.stats = {}
@@ -228,14 +250,36 @@ class Bridge:
         self.scope = (self.bot_id, self.active_chat)
         self.next_cleanup = 0.0
 
+    @property
+    def pi(self):
+        return self.backend.raw if self.backend else None
+
+    def _active_backend_name(self) -> str:
+        if self.backend:
+            return self.backend.capabilities.name
+        return self.backend_name
+
+    def _backend_caps(self):
+        if self.backend:
+            return self.backend.capabilities
+        return CODEX_CAPABILITIES if self.backend_name == "codex" else PI_CAPABILITIES
+
+    def _backend_label(self) -> str:
+        return self._backend_caps().label
+
+    def _new_backend(self, backend_name: str):
+        if backend_name == "codex":
+            return self.make_codex()
+        return PiBackend(self.make_pi())
+
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
         return await self.ui.show(self.epoch, text, rows, mid, blocks=blocks)
 
     async def refresh_stats(self):
-        if not self.pi or self.pi.dead:
+        if not self.backend or self.backend.dead:
             return
         with suppress(Refused, OSError):
-            stats = await self.pi.ask("get_session_stats")
+            stats = await self.backend.get_stats()
             if isinstance(stats, dict):
                 self.stats = stats
                 cu = stats.get("contextUsage")
@@ -264,14 +308,19 @@ class Bridge:
             return list(self.run.nodes)[-limit:]
         if self.file and self.file.exists():
             with suppress(Refused, OSError, ValueError):
-                saved = inspect(self.project, self.file)
+                saved = (
+                    inspect_codex(self.project, self.file, self.cfg.codex_home)
+                    if self._active_backend_name() == "codex"
+                    else inspect(self.project, self.file)
+                )
                 if saved.nodes:
                     return list(saved.nodes)[-limit:]
         return list(self.recent_nodes)[-limit:]
 
     async def release(self, clean_exit=True):
+        label = self._backend_label()
         if self.run:
-            raise Refused("请先停止当前任务，等 Pi 确认后再释放或切换。")
+            raise Refused(f"请先停止当前任务，等 {label} 确认后再释放或切换。")
         if self.compacting:
             raise Refused("正在压缩上下文，请等待完成或先取消压缩后再释放。")
         if self.pump and self.pump != asyncio.current_task():
@@ -280,19 +329,24 @@ class Bridge:
                 await self.pump
         self.pump = None
         try:
-            if self.pi:
-                safe = clean_exit and not self.pi.dead
-                closed = await self.pi.close()
+            if self.backend:
+                active_name = self._active_backend_name()
+                safe = clean_exit and not self.backend.dead
+                closed = await self.backend.close()
                 if clean_exit and not (safe and closed):
-                    raise Refused("Pi 未确认正常退出，未自动交接；请先核实历史。")
+                    raise Refused(f"{label} 未确认正常退出，未自动交接；请先核实历史。")
                 if safe and closed and self.file and self.file.exists():
-                    item = inspect(self.project, self.file)
+                    item = (
+                        inspect_codex(self.project, self.file, self.cfg.codex_home)
+                        if active_name == "codex"
+                        else inspect(self.project, self.file)
+                    )
                     if item.sid == self.sid:
                         self.db.grant(item)
         finally:
             if self.lease:
                 self.lease.close()
-            self.pi = self.lease = self.file = self.sid = None
+            self.backend = self.lease = self.file = self.sid = None
             self.info = {}
             self.stats = {}
             self.compacted_estimate = None
@@ -303,11 +357,11 @@ class Bridge:
             self.queue.clear()
             self.ui.keys.clear()
 
-    async def connect(self, project, item=None):
+    async def connect(self, project, item=None, *, backend_name=None):
         if (
             item
-            and self.pi
-            and not self.pi.dead
+            and self.backend
+            and not self.backend.dead
             and self.sid == item.sid
             and self.file == item.file
         ):
@@ -316,8 +370,19 @@ class Bridge:
             raise Refused("运行中的任务不允许切换；可以只读查看历史。")
         if self.compacting:
             raise Refused("上下文正在压缩中，暂不允许切换会话。")
+        target_backend = (
+            item.backend
+            if item
+            else backend_name or project.backend or self.backend_name
+        )
+        if target_backend not in self.cfg.backends:
+            raise Refused(f"当前配置未启用 {target_backend} 后端。")
         if item:
-            current = inspect(project, item.file)
+            current = (
+                inspect_codex(project, item.file, self.cfg.codex_home)
+                if target_backend == "codex"
+                else inspect(project, item.file)
+            )
             if (current.sid, current.signature) != (item.sid, item.signature):
                 raise Refused("会话已经变化，请重新预览。")
             if not self.db.released(item):
@@ -326,44 +391,53 @@ class Bridge:
                 )
         await self.release()
         lease = self.db.lease(project.root)
-        pi = self.make_pi()
+        backend = self._new_backend(target_backend)
         sid = item.sid if item else str(uuid.uuid4())
         try:
             if item:
-                current = inspect(project, item.file)
+                current = (
+                    inspect_codex(project, item.file, self.cfg.codex_home)
+                    if target_backend == "codex"
+                    else inspect(project, item.file)
+                )
                 if (current.sid, current.signature) != (item.sid, item.signature):
                     raise Refused("接手前会话已改变，请重新预览。")
                 self.db.claim(current)
-            data = await pi.start(
+            data = await backend.start(
                 self.cfg, project, sid, item.file if item else None, lease
             )
         except BaseException:
             lease.close()
             raise
-        self.pi = pi
+        self.backend = backend
+        self.backend_name = target_backend
         self.lease = lease
-        self.sid = sid
+        self.sid = str(data.get("sessionId") or sid)
         self.project = project
         self.info = data
         self.stats = {}
         self.compacted_estimate = None
         self.recent_nodes = list(item.nodes[-8:]) if item else []
-        self.file = Path(data["sessionFile"])
+        sfile = data.get("sessionFile") or ""
+        self.file = Path(sfile) if sfile else None
         self.db.set("project", project.name)
+        self.db.set("backend", target_backend)
         await self.refresh_stats()
-        self.pump = asyncio.create_task(self.events(pi))
+        self.pump = asyncio.create_task(self.events(backend))
 
     async def ensure(self):
-        if self.pi and self.pi.dead:
-            raise Refused("Pi RPC 已断开，请先释放会话并核实状态。")
-        if not self.pi:
-            await self.connect(self.project)
+        if self.backend and self.backend.dead:
+            raise Refused(f"{self._backend_label()} RPC 已断开，请先释放会话并核实状态。")
+        if not self.backend:
+            await self.connect(self.project, backend_name=self.backend_name)
 
     async def home(self, mid=None, note=""):
-        if self.pi and not self.pi.dead and not self.run and not self.compacting:
+        if self.backend and not self.backend.dead and not self.run and not self.compacting:
             with suppress(Refused, OSError):
-                self.info = await self.pi.ask("get_state")
+                self.info = await self.backend.get_state()
             await self.refresh_stats()
+        quota = await self.current_quota(refresh=False)
+        label = self._backend_label()
         model = model_label(model_key(self.info.get("model")))
         name = brief(self.info.get("sessionName") or "新任务", 64)
         run_state = (
@@ -375,15 +449,17 @@ class Bridge:
         auto_compact = self.info.get("autoCompactionEnabled")
         recent = self._session_nodes(4, key_only=True)
         text = (
-            f"Pi 控制台 · {self.project.name}\n"
+            f"{label} 控制台 · {self.project.name}\n"
             f"{short_title(name, 26)} · {run_state}\n"
             f"模型：{model}\n"
-            f"推理：{self.info.get('thinkingLevel', '—')} · 直接执行（Pi 原生权限）"
+            f"推理：{self.info.get('thinkingLevel', '—')} · 直接执行（{label} 原生权限）"
         )
         if ctx:
             text += f"\n上下文：{ctx['bar']} {ctx['compact_line']}"
         else:
             text += "\n上下文：未连接或暂无用量"
+        if quota and quota.get("compact_line"):
+            text += f"\n额度：{quota['compact_line']}"
         if recent:
             text += "\n\n最近关键节点：\n" + "\n".join(recent)
         if self.deferred:
@@ -401,27 +477,76 @@ class Bridge:
             deferred=bool(self.deferred),
             recent_nodes=recent,
             note=note,
+            backend_label=label,
+            quota=quota,
+        )
+        rows = [
+            [B("模型", "models"), B("推理强度", "levels")],
+            [B("上下文用量", "context"), B("压缩上下文", "compact")],
+            [B("历史任务", "history"), B("会话节点", "nodes")],
+            [B("新建任务", "projects"), B("任务改名", "rename")],
+            [B("最近答复", "last"), B("释放给电脑", "release")],
+        ]
+        if len(self.cfg.backends) > 1:
+            rows.append([B(f"引擎：{label}（切换）", "backends")])
+        rows.append(
+            [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")]
+        )
+        return await self.panel(text, rows, mid, blocks=blocks)
+
+    async def current_quota(self, *, refresh=False):
+        if (
+            not self.backend
+            or self.backend.dead
+            or not self.backend.capabilities.supports_account_quota
+        ):
+            return None
+        with suppress(Refused, OSError):
+            raw = await self.backend.get_account_quota(refresh=refresh)
+            return quota_summary(raw)
+        return None
+
+    async def quota_view(self, mid=None):
+        if self._active_backend_name() != "codex":
+            if "codex" in self.cfg.backends:
+                raise Refused("当前引擎不是 Codex；请先发 /backend codex 切换后再查看账户额度。")
+            raise Refused("当前配置未启用 Codex，不支持读取账户额度。")
+        await self.ensure()
+        quota = await self.current_quota(refresh=True)
+        lines = [f"Codex 账户额度 · {self.project.name}"]
+        if not quota:
+            lines.append("暂无额度信息。")
+        elif quota.get("error") and not quota.get("rows"):
+            lines.append(quota["error"])
+        else:
+            if quota.get("plan"):
+                lines.append(f"套餐：{quota['plan']}")
+            for k, v in quota.get("rows") or []:
+                lines.append(f"{k}：{v}")
+        blocks = presentation.quota_panel_blocks(
+            project=self.project.name,
+            backend_label=self._backend_label(),
+            quota=quota,
         )
         return await self.panel(
-            text,
-            [
-                [B("模型", "models"), B("推理强度", "levels")],
-                [B("上下文用量", "context"), B("压缩上下文", "compact")],
-                [B("历史任务", "history"), B("会话节点", "nodes")],
-                [B("新建任务", "projects"), B("任务改名", "rename")],
-                [B("最近答复", "last"), B("释放给电脑", "release")],
-                [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")],
-            ],
+            "\n".join(lines),
+            [[B("刷新额度", "quota"), B("控制台", "home")]],
             mid,
             blocks=blocks,
         )
 
     async def context_view(self, mid=None, note=""):
-        if self.pi and not self.pi.dead:
+        if self.backend and not self.backend.dead:
             if not self.run and not self.compacting:
                 with suppress(Refused, OSError):
-                    self.info = await self.pi.ask("get_state")
+                    self.info = await self.backend.get_state()
             await self.refresh_stats()
+        caps = self._backend_caps()
+        quota = (
+            await self.current_quota(refresh=not self.run)
+            if caps.supports_account_quota
+            else None
+        )
         model = model_label(model_key(self.info.get("model")))
         name = brief(self.info.get("sessionName") or "新任务", 64)
         ctx = self.current_context(self.run)
@@ -442,6 +567,8 @@ class Bridge:
             if auto_compact is True
             else "已关闭"
             if auto_compact is False
+            else "由策略控制"
+            if not caps.supports_auto_compaction_toggle
             else "未知"
         )
         lines = [
@@ -453,8 +580,11 @@ class Bridge:
                 else "当前占用：未上报（请先连接并开始对话）"
             ),
             f"自动压缩：{auto_label} · 会话累计 tokens：{presentation.count(session_tokens, 'total')}",
-            "发送 /compact 或 /compact <保留重点> 可立即压缩上下文。",
         ]
+        if quota and quota.get("rows"):
+            for k, v in quota["rows"]:
+                lines.append(f"{k}：{v}")
+        lines.append("发送 /compact 或 /compact <保留重点> 可立即压缩上下文。")
         if note:
             lines.append(note)
         blocks = presentation.context_panel_blocks(
@@ -466,9 +596,18 @@ class Bridge:
             session_tokens=session_tokens,
             message_count=msg_count if type(msg_count) is int else None,
             note=note,
+            quota=quota,
         )
-        rows = [[B("立即压缩上下文", "compact", style="primary"), B("刷新", "context")]]
-        if self.pi and not self.pi.dead and isinstance(auto_compact, bool):
+        top_row = [B("立即压缩上下文", "compact", style="primary"), B("刷新", "context")]
+        if caps.supports_account_quota:
+            top_row.append(B("账户额度", "quota"))
+        rows = [top_row]
+        if (
+            caps.supports_auto_compaction_toggle
+            and self.backend
+            and not self.backend.dead
+            and isinstance(auto_compact, bool)
+        ):
             rows.append(
                 [
                     B(
@@ -503,10 +642,15 @@ class Bridge:
             if self.compact_instructions
             else "",
         )
+        rows = (
+            [[B("取消压缩", "abort_compact", style="danger")]]
+            if self._backend_caps().supports_compact_cancel
+            else []
+        )
         return await self.ui.show(
             self.epoch,
             "\n".join(lines),
-            [[B("取消压缩", "abort_compact", style="danger")]],
+            rows,
             self.compact_card or None,
             blocks=blocks,
         )
@@ -516,19 +660,19 @@ class Bridge:
             raise Refused("当前有任务运行中，请先等待完成或发送 /stop 后再压缩上下文。")
         if self.compacting:
             raise Refused("上下文正在压缩中，请稍候。")
-        if not self.pi:
+        if not self.backend:
             raise Refused(
                 "当前尚未连接任何会话，请先发消息开始任务或从「历史任务」继续已有会话后再压缩上下文。"
             )
-        if self.pi.dead:
-            raise Refused("Pi RPC 已断开，请先释放会话并核实状态。")
+        if self.backend.dead:
+            raise Refused(f"{self._backend_label()} RPC 已断开，请先释放会话并核实状态。")
         with suppress(Refused, OSError):
-            self.info = await self.pi.ask("get_state")
+            self.info = await self.backend.get_state()
         await self.refresh_stats()
         self.compacting = True
         self.compact_id = secrets.token_hex(10)
         self.compact_start = time.monotonic()
-        self.compact_phase = "已提交，等待 Pi 整理上下文"
+        self.compact_phase = f"已提交，等待 {self._backend_label()} 整理上下文"
         self.compact_instructions = brief(instructions, 300) if instructions else ""
         try:
             self.compact_card = await self.show_compact_card()
@@ -544,18 +688,17 @@ class Bridge:
             self.compact_card,
             scope=self.scope,
         )
-        pi = self.pi
+        backend = self.backend
         self.compact_task = asyncio.create_task(
-            self._run_compact(pi, self.compact_id, self.compact_instructions)
+            self._run_compact(backend, self.compact_id, self.compact_instructions)
         )
 
-    async def _run_compact(self, pi, compact_id, instructions):
+    async def _run_compact(self, backend, compact_id, instructions):
         start = self.compact_start
         err_text = ""
         result = None
         try:
-            kwargs = {"customInstructions": instructions} if instructions else {}
-            result = await pi.ask("compact", timeout=180, **kwargs)
+            result = await backend.compact(instructions, timeout=180)
         except asyncio.CancelledError:
             return
         except (Refused, OSError) as exc:
@@ -571,7 +714,7 @@ class Bridge:
             self.compact_id = ""
             if card:
                 self.ui.forget(card)
-            if self.pi is not pi:
+            if self.backend is not backend:
                 self.db.end(compact_id, "中断，待核实", cleanup="interrupt")
                 if card:
                     await self.retire(compact_id, card, "interrupt")
@@ -591,7 +734,7 @@ class Bridge:
             if type(tokens_after) is int and tokens_after >= 0:
                 self.compacted_estimate = tokens_after
             with suppress(Refused, OSError):
-                self.info = await pi.ask("get_state")
+                self.info = await backend.get_state()
             await self.refresh_stats()
             ctx = self.current_context()
             before_s = (
@@ -633,26 +776,28 @@ class Bridge:
     async def abort_compact(self):
         if not self.compacting:
             raise Refused("当前没有正在进行的上下文压缩。")
+        if not self._backend_caps().supports_compact_cancel:
+            raise Refused(f"{self._backend_label()} 当前不支持中途取消压缩，请稍候完成。")
         self.compact_phase = "正在取消压缩..."
         with suppress(TelegramError):
             await self.show_compact_card()
-        if self.pi and not self.pi.dead:
-            await self.pi.ask("abort")
+        if self.backend and not self.backend.dead:
+            await self.backend.abort()
 
     async def models(self, page=0, mid=None):
         await self.ensure()
         try:
-            data = await self.pi.ask("get_available_models")
+            raw_models = await self.backend.get_available_models()
         except Refused as e:
             return await self.panel(
                 str(e), [[B("重试", "models"), B("返回", "home")]], mid
             )
         recent = [tuple(x) for x in self.db.get("recent", [])]
         options = sorted(
-            {model_key(m) for m in data.get("models", []) if all(model_key(m))},
+            raw_models,
             key=lambda x: (recent.index(x) if x in recent else len(recent), *x),
         )
-        selected = model_key((await self.pi.ask("get_state")).get("model"))
+        selected = model_key((await self.backend.get_state()).get("model"))
         opts, page, pages = paginate(options, page)
         rows = [
             [B(("✓ " if x == selected else "") + model_label(x), "model", x)]
@@ -668,7 +813,7 @@ class Bridge:
             + (
                 "常用模型在前；✓ 是当前模型。"
                 if opts
-                else "Pi 未返回可用模型，请检查服务器上的模型配置。"
+                else f"{self._backend_label()} 未返回可用模型，请检查服务器上的模型配置。"
             ),
             rows + [nav, [B("刷新", "models"), B("返回", "home")]],
             mid,
@@ -678,8 +823,8 @@ class Bridge:
         await self.ensure()
         if "model" in self.deferred:
             raise Refused("已预约更换模型；新模型生效后再选择其推理档位。")
-        levels = (await self.pi.ask("get_available_thinking_levels")).get("levels", [])
-        info = await self.pi.ask("get_state")
+        levels = await self.backend.get_available_thinking_levels()
+        info = await self.backend.get_state()
         rows = [
             [
                 B(
@@ -699,46 +844,41 @@ class Bridge:
     async def configure(self, kind, value):
         if kind == "model":
             provider, mid = value
-            await self.pi.ask("set_model", provider=provider, modelId=mid)
-            info = await self.pi.ask("get_state")
-            if model_key(info.get("model")) != tuple(value):
-                raise Refused("Pi 未确认切换，请刷新模型列表。")
+            info = await self.backend.set_model(provider, mid)
             recent = self.db.get("recent", [])
             self.db.set(
                 "recent", ([list(value)] + [x for x in recent if x != list(value)])[:12]
             )
         else:
             m, level = value
-            if model_key((await self.pi.ask("get_state")).get("model")) != tuple(
+            cur_info = await self.backend.get_state()
+            if model_key(cur_info.get("model")) != tuple(
                 m
-            ) or level not in (await self.pi.ask("get_available_thinking_levels")).get(
-                "levels", []
-            ):
+            ) or level not in await self.backend.get_available_thinking_levels():
                 raise Refused("模型或档位已变更，请重新选择。")
-            await self.pi.ask("set_thinking_level", level=level)
-            info = await self.pi.ask("get_state")
-            if info.get("thinkingLevel") != level:
-                raise Refused("Pi 未确认推理强度。")
+            info = await self.backend.set_thinking_level(level)
         self.info = info
         await self.refresh_stats()
 
     async def history(self, q="", page=0, mid=None):
         found = await asyncio.to_thread(
-            self.catalog.list, self.cfg.projects.values(), q
+            self.catalog.list, self.cfg.projects.values(), q, cfg=self.cfg
         )
+        multi = len(self.cfg.backends) > 1
         opts, page, pages = paginate(found, page, 5)
         rows = []
         lines = [f"历史任务　·　{len(found)} 条　{page + 1}/{pages}"]
         for n, s in enumerate(opts, 1):
+            tag = f" [{ 'Codex' if s.backend == 'codex' else 'Pi' }]" if multi else ""
             lines.append(
-                f"{n}. {s.title}　·　{s.project.name}\n{stamp(s.modified)}　{brief(s.last, 55)}"
+                f"{n}. {s.title}　·　{s.project.name}{tag}\n{stamp(s.modified)}　{brief(s.last, 55)}"
             )
             rows.append(
                 [
                     B(
-                        f"{n}　{s.title} · {s.project.name}",
+                        f"{n}　{s.title} · {s.project.name}{tag}",
                         "peek",
-                        (s.project.name, s.file, s.sid),
+                        (s.project.name, s.file, s.sid, s.backend),
                     )
                 ]
             )
@@ -753,25 +893,35 @@ class Bridge:
         )
 
     def saved(self, arg):
-        name, file, sid = arg
-        item = inspect(self.cfg.projects[name], file)
+        if len(arg) == 4:
+            name, file, sid, backend = arg
+        else:
+            name, file, sid = arg
+            backend = "pi"
+        proj = self.cfg.projects[name]
+        item = (
+            inspect_codex(proj, file, self.cfg.codex_home)
+            if backend == "codex"
+            else inspect(proj, file)
+        )
         if item.sid != sid:
             raise Refused("记录已改变，请重新查找。")
         return item
 
     async def peek(self, arg, mid):
         s = self.saved(arg)
-        active = self.pi and self.file == s.file and not self.pi.dead
+        active = self.backend and self.file == s.file and not self.backend.dead
         if active:
             status = "手机已接手"
-        elif (not self.pi or self.project != s.project) and self.db.busy(
+        elif (not self.backend or self.project != s.project) and self.db.busy(
             s.project.root
         ):
             status = "项目正被占用，只读预览"
         else:
             status = "已交接，可继续" if self.db.released(s) else "未确认释放，只读预览"
+        tag = f" · {'Codex' if s.backend == 'codex' else 'Pi'}" if len(self.cfg.backends) > 1 else ""
         return await self.panel(
-            f"{s.title}\n{s.project.name} · {stamp(s.modified)} · {status}\n\n"
+            f"{s.title}\n{s.project.name}{tag} · {stamp(s.modified)} · {status}\n\n"
             + ("\n".join(s.nodes[-10:]) or "暂无节点"),
             [
                 [B("继续此任务", "resume", arg, "primary"), B("刷新", "peek", arg)],
@@ -780,11 +930,50 @@ class Bridge:
             mid,
         )
 
+    async def switch_backend(self, target_backend, mid=None):
+        if target_backend not in self.cfg.backends:
+            raise Refused(f"当前配置未启用 {target_backend} 后端。")
+        if self.run:
+            raise Refused("任务运行中，请先停止后再切换引擎。")
+        if self.compacting:
+            raise Refused("正在压缩上下文，请等待完成再切换引擎。")
+        if self.backend and self._active_backend_name() == target_backend:
+            return await self.home(mid)
+        await self.release()
+        self.backend_name = target_backend
+        self.db.set("backend", target_backend)
+        label = "Codex" if target_backend == "codex" else "Pi"
+        return await self.home(mid, f"已切换到 {label} 引擎，发消息即可新建会话。")
+
     async def action(self, b, mid):
         op, arg = b.op, b.arg
         if op == "home":
             self.input = None
             return await self.home(mid)
+        if op == "backends":
+            if len(self.cfg.backends) < 2:
+                return await self.home(mid)
+            rows = [
+                [
+                    B(
+                        ("✓ " if name == self._active_backend_name() else "")
+                        + ("Codex" if name == "codex" else "Pi"),
+                        "set_backend",
+                        name,
+                    )
+                ]
+                for name in self.cfg.backends
+            ]
+            rows.append([B("返回", "home")])
+            return await self.panel(
+                "选择执行引擎（切换会结束当前已连接的空会话并按新引擎开启）",
+                rows,
+                mid,
+            )
+        if op == "set_backend":
+            return await self.switch_backend(arg, mid)
+        if op == "quota":
+            return await self.quota_view(mid)
         if op == "context":
             return await self.context_view(mid)
         if op == "compact":
@@ -796,8 +985,7 @@ class Bridge:
             if self.run or self.compacting:
                 raise Refused("当前有任务或压缩正在运行，请稍后再调整自动压缩。")
             enabled = bool(arg)
-            await self.pi.ask("set_auto_compaction", enabled=enabled)
-            self.info = await self.pi.ask("get_state")
+            self.info = await self.backend.set_auto_compaction(enabled)
             return await self.context_view(
                 mid, "自动压缩已" + ("开启。" if enabled else "关闭。")
             )
@@ -810,13 +998,31 @@ class Bridge:
             await self.connect(s.project, s)
             return await self.home(mid, "已在原会话继续，直接发下一句即可。")
         if op == "projects":
+            if len(self.cfg.backends) > 1:
+                rows = [
+                    [
+                        B(
+                            f"{n} · {'Codex' if bname == 'codex' else 'Pi'}",
+                            "new",
+                            (n, bname),
+                        )
+                        for bname in self.cfg.backends
+                    ]
+                    for n in self.cfg.projects
+                ]
+            else:
+                rows = [[B(n, "new", n)] for n in self.cfg.projects]
             return await self.panel(
                 "在哪个项目新建任务？",
-                [[B(n, "new", n)] for n in self.cfg.projects] + [[B("返回", "home")]],
+                rows + [[B("返回", "home")]],
                 mid,
             )
         if op == "new":
-            await self.connect(self.cfg.projects[arg])
+            if isinstance(arg, (list, tuple)) and len(arg) == 2:
+                pname, bname = arg
+                await self.connect(self.cfg.projects[pname], backend_name=bname)
+            else:
+                await self.connect(self.cfg.projects[arg])
             return await self.home(mid, "新会话已准备好。")
         if op == "models":
             return await self.models(arg or 0, mid)
@@ -830,7 +1036,7 @@ class Bridge:
                 self.deferred[op] = arg
                 return await self.home(mid, "已预约，下次任务生效。")
             await self.configure(op, arg)
-            return await self.home(mid, "Pi 已确认设置。")
+            return await self.home(mid, f"{self._backend_label()} 已确认设置。")
         if op == "search":
             self.input = ("search", None)
             return await self.panel(
@@ -865,7 +1071,7 @@ class Bridge:
             )
         if op == "last":
             await self.ensure()
-            msgs = (await self.pi.ask("get_messages")).get("messages", [])
+            msgs = await self.backend.get_messages()
             last = next(
                 (
                     visible_content(m)
@@ -948,6 +1154,10 @@ class Bridge:
                     "release": "释放给电脑",
                     "richcheck": "验证 Telegram 原生富消息",
                 }
+                if len(self.cfg.backends) > 1:
+                    commands["backend"] = "切换执行引擎（Pi / Codex）"
+                if "codex" in self.cfg.backends:
+                    commands["quota"] = "查看 Codex 账户额度（5h / 周）"
                 with suppress(TelegramError):
                     await self.tg.call(
                         "setMyCommands",
@@ -960,6 +1170,14 @@ class Bridge:
             if cmd in ("start", "menu", "cancel"):
                 self.input = None
                 return await self.home()
+            if cmd == "backend":
+                self.input = None
+                if cmd_arg:
+                    return await self.switch_backend(cmd_arg.strip().lower())
+                return await self.action(B("", "backends"), None)
+            if cmd == "quota":
+                self.input = None
+                return await self.quota_view()
             if cmd == "context":
                 self.input = None
                 return await self.context_view()
@@ -978,7 +1196,7 @@ class Bridge:
             if cmd in ("permissions", "grant"):
                 self.input = None
                 return await self.tg.card(
-                    "当前为 Pi 原生权限模式，所有 Agent 可执行的操作均可直接运行，无需单独文件授权。"
+                    f"当前为 {self._backend_label()} 原生权限模式，所有 Agent 可执行的操作均可直接运行，无需单独文件授权。"
                 )
             if cmd == "stop":
                 if self.compacting and not self.run:
@@ -999,17 +1217,18 @@ class Bridge:
                 self.input = None
                 if op == "search":
                     return await self.history(text)
-                if op == "rename" and self.sid == key and self.pi:
-                    await self.pi.ask("set_session_name", name=brief(text, 80))
-                    self.info = await self.pi.ask("get_state")
+                if op == "rename" and self.sid == key and self.backend:
+                    new_name = brief(text, 80)
+                    await self.backend.set_session_name(new_name)
+                    self.info = await self.backend.get_state()
                     return await self.home(note="任务名已更新。")
                 if op == "steer" and self.run and self.run.id == key:
-                    await self.pi.ask("steer", message=text)
+                    await self.backend.steer(text)
                     self.run.add_milestone(f"↪ 纠正方向：{brief(text, 60)}", important=True)
                     self.run.nodes.append(f"纠正方向：{brief(text, 60)}")
                     await self.maybe_refresh_run(self.run, force=True)
                     return await self.tg.card(
-                        "Pi 已接到纠正方向，将在下一个可介入的节点处理。"
+                        f"{self._backend_label()} 已接到纠正方向，将在下一个可介入的节点处理。"
                     )
                 raise Refused("原输入已失效，不会投递到其他任务。")
             if self.compacting:
@@ -1067,6 +1286,7 @@ class Bridge:
         if r.active_tool_meta:
             _, act_label, act_target = next(reversed(r.active_tool_meta.values()))
             active_tool = (act_label, act_target)
+        label = self._backend_label()
         blocks = presentation.working(
             r.title,
             meta,
@@ -1079,12 +1299,13 @@ class Bridge:
             stopping=r.stopping,
             active_tool=active_tool,
             active_keys=tuple(r.active_tools.keys()),
+            backend_label=label,
         )
         fallback = self.status(r)
         if r.public_summary:
             fallback += "\n思考摘要：" + r.public_summary
         if r.public_update:
-            fallback += "\nPi 进展：" + r.public_update
+            fallback += f"\n{label} 进展：" + r.public_update
         key_fallback = presentation.select_key_milestones(
             r.milestones, limit=4, exclude_keys=tuple(r.active_tools.keys())
         )
@@ -1125,25 +1346,36 @@ class Bridge:
             await self.configure(k, v)
         name = self.info.get("sessionName") or brief(text, 52) or "新任务"
         if not self.info.get("sessionName") and not self.info.get("messageCount"):
-            await self.pi.ask("set_session_name", name=name)
+            with suppress(Refused, OSError):
+                await self.backend.set_session_name(name)
             self.info["sessionName"] = name
+        base_tokens = {}
+        if isinstance(self.stats, dict) and isinstance(self.stats.get("tokens"), dict):
+            raw_tok = self.stats["tokens"]
+            base_tokens = {
+                k: raw_tok[k]
+                for k in ("input", "output", "cacheRead", "cacheWrite", "total")
+                if type(raw_tok.get(k)) is int
+            }
         r = Run(
             secrets.token_hex(10),
             brief(name, 80),
+            phase=f"已提交，等待 {self._backend_label()}",
             preview=self.cfg.preview and not self.simple,
             model=model_label(model_key(self.info.get("model"))),
+            usage_baseline=base_tokens,
         )
         r.card = await self.show_run(r)
         self.db.start(r.id, self.project.name, self.sid, r.card, scope=self.scope)
         self.run = r
         try:
-            response = await self.pi.ask("prompt", message=text)
+            response = await self.backend.start_turn(text)
         except OSError:
             await self.finish("中断，待核实", with_stats=False)
             await self.release(False)
             raise
         except Refused:
-            if not self.pi or self.pi.dead:
+            if not self.backend or self.backend.dead:
                 await self.finish("中断，待核实", with_stats=False)
                 await self.release(False)
             else:
@@ -1152,7 +1384,7 @@ class Bridge:
                 self.ui.forget(r.card)
                 await self.retire(r.id, r.card, "delete")
             raise
-        if response.get("disposition") == "handled":
+        if response.get("handled"):
             await self.finish("已处理（未启动模型）")
 
     async def stop(self, key):
@@ -1160,21 +1392,16 @@ class Bridge:
         if not r or key != r.id:
             raise Refused("没有对应的运行中任务。")
         r.stopping = True
-        r.add_milestone("■ 收到停止请求，等待 Pi 确认", important=True)
+        r.add_milestone(f"■ 收到停止请求，等待 {self._backend_label()} 确认", important=True)
         self.queue.clear()
         with suppress(TelegramError):
             await self.show_run(r)
-        await self.pi.ask("abort")
+        await self.backend.abort()
 
     async def tool(self, e):
-        """取消无交互终端无法应答的第三方扩展对话框，避免 Pi 进程卡死。"""
-        rid = e.get("id")
-        method = e.get("method")
-        if not rid or method not in ("input", "confirm", "select", "editor"):
-            return
-        await self.pi.send(
-            {"type": "extension_ui_response", "id": rid, "cancelled": True}
-        )
+        """取消无交互终端无法应答的第三方扩展对话框，避免子进程卡死。"""
+        if self.backend:
+            await self.backend.handle_ui_request(e)
 
     def _sync_tool_progress(self, r):
         if r.sub_progress:
@@ -1187,14 +1414,14 @@ class Bridge:
         else:
             r.progress = None
 
-    async def events(self, pi):
+    async def events(self, backend):
         while True:
-            e = await pi.events.get()
+            e = await backend.events.get()
             if not isinstance(e, dict):
                 continue
             kind = e.get("type")
             async with self.lock:
-                if self.pi is not pi:
+                if self.backend is not backend:
                     return
                 try:
                     if kind == "disconnected":
@@ -1261,11 +1488,30 @@ class Bridge:
                             await self.show_run(r)
                     elif kind == "preview":
                         r.draft = (r.draft + str(e.get("text", "")))[:9000]
+                    elif kind == "usage_updated":
+                        cu = e.get("contextUsage")
+                        if isinstance(cu, dict):
+                            self.compacted_estimate = None
+                            r.context_usage = cu
+                        tot = e.get("total")
+                        if isinstance(tot, dict):
+                            for src_k, base_k in (
+                                ("input", "input"),
+                                ("output", "output"),
+                                ("cacheRead", "cacheRead"),
+                                ("cacheWrite", "cacheWrite"),
+                                ("totalTokens", "total"),
+                            ):
+                                if type(tot.get(src_k)) is int:
+                                    r.usage[src_k] = max(
+                                        0, tot[src_k] - r.usage_baseline.get(base_k, 0)
+                                    )
+                        await self.maybe_refresh_run(r)
                     elif kind in ("tool_execution_start", "tool_execution_end"):
                         tool = e.get("toolName") or ""
                         call_id = e.get("toolCallId") or ""
                         is_nested = bool(e.get("parentToolCallId"))
-                        is_readonly = tool in READONLY_TOOLS
+                        is_readonly = bool(e.get("readonly")) or (tool in READONLY_TOOLS)
                         if kind.endswith("start"):
                             desc = tool_desc(tool, e.get("args"))
                             act = tool_short_label(tool)
@@ -1568,9 +1814,12 @@ class Bridge:
         if self.input and self.input[0] == "steer":
             self.input = None
         stats = {}
-        if with_stats and self.pi and not self.pi.dead:
+        if with_stats and self.backend and not self.backend.dead:
             with suppress(Refused, OSError):
-                self.info = await self.pi.ask("get_state")
+                self.info = await self.backend.get_state()
+                sfile = self.info.get("sessionFile") or ""
+                if sfile and not self.file:
+                    self.file = Path(sfile)
             await self.refresh_stats()
             stats = self.stats if isinstance(self.stats, dict) else {}
         if status != "已完成":
@@ -1719,7 +1968,7 @@ class Bridge:
                 self.db.end(r.id, "中断，待核实", cleanup="interrupt")
                 self.ui.forget(r.card)
                 await self.retire(r.id, r.card, "interrupt")
-            await self.release(not interrupted and (not self.pi or not self.pi.dead))
+            await self.release(not interrupted and (not self.backend or not self.backend.dead))
 
     async def dispatch(self, update):
         ident = update.get("update_id")

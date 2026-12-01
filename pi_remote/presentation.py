@@ -313,6 +313,7 @@ def working(
     stopping=False,
     active_tool=None,
     active_keys=(),
+    backend_label="Pi",
 ):
     """渲染方案 A（呼吸卡片风）运行中临时状态卡：单行短标题、细线进度、引用块进展、只读自动折叠。"""
     prefix_icon = "⏹ 正在停止 · " if stopping else "🟢 进行中 · "
@@ -361,7 +362,9 @@ def working(
         blocks.append(blockquote([rich_para([bold("思考摘要"), "\n", clean(summary)])]))
     if public_update:
         blocks.append(
-            blockquote([rich_para([bold("Pi 进展"), "\n", clean(public_update)])])
+            blockquote(
+                [rich_para([bold(f"{clean(backend_label)} 进展"), "\n", clean(public_update)])]
+            )
         )
 
     blocks.extend(
@@ -392,6 +395,8 @@ def home_blocks(
     deferred=False,
     recent_nodes=(),
     note="",
+    backend_label="Pi",
+    quota=None,
 ):
     """控制台主面板富消息（统一呼吸卡片风）。"""
     state_badge = (
@@ -402,7 +407,7 @@ def home_blocks(
         else f"🔵 {short_target(run_state, 28)}"
     )
     blocks = [
-        heading(f"Pi 控制台 · {project}", 4),
+        heading(f"{clean(backend_label)} 控制台 · {project}", 4),
         footer(f"{short_title(name, 26)} · {state_badge}"),
         rich_para(
             [
@@ -411,7 +416,7 @@ def home_blocks(
                 "\n",
                 bold("推理 "),
                 clean(thinking),
-                " · 直接执行（Pi 原生权限）",
+                f" · 直接执行（{clean(backend_label)} 原生权限）",
             ]
         ),
     ]
@@ -434,6 +439,11 @@ def home_blocks(
         )
     else:
         blocks.append(footer("上下文：未连接或暂无用量（发消息后自动显示）"))
+
+    if isinstance(quota, dict) and quota.get("compact_line"):
+        blocks.append(
+            rich_para([bold("额度 "), clean(quota["compact_line"])])
+        )
 
     node_lines = _milestone_lines(recent_nodes)
     if node_lines:
@@ -458,6 +468,7 @@ def context_panel_blocks(
     session_tokens,
     message_count=None,
     note="",
+    quota=None,
 ):
     """上下文用量详情面板（统一呼吸卡片风）。"""
     blocks = [
@@ -495,10 +506,38 @@ def context_panel_blocks(
     ]
     if type(message_count) is int:
         rows.append(("消息数", str(message_count)))
+    if isinstance(quota, dict) and quota.get("rows"):
+        rows.extend(quota["rows"])
     blocks.append(grid(("指标", "数值"), rows))
     if note:
         blocks.append(blockquote([para(note)]))
     blocks.append(footer("发送 /compact 或 /compact <保留重点> 可主动压缩上下文"))
+    return blocks
+
+
+def quota_panel_blocks(*, project, backend_label, quota):
+    """Codex 账户额度详情面板（5h / 周额度 / Credits 余额）。"""
+    blocks = [heading(f"{clean(backend_label)} 账户额度 · {project}", 4)]
+    if not isinstance(quota, dict):
+        blocks.append(footer("暂无额度信息，请先连接 Codex 会话或点击刷新。"))
+        return blocks
+    if quota.get("error") and not quota.get("rows"):
+        blocks.append(blockquote([para(quota["error"])]))
+        return blocks
+    meta = []
+    if quota.get("plan"):
+        meta.append(f"套餐 {quota['plan']}")
+    if quota.get("ordinary_allowed") is False:
+        meta.append("普通额度已达上限")
+    elif quota.get("ordinary_allowed") is True:
+        meta.append("额度正常")
+    if meta:
+        blocks.append(footer(" · ".join(meta)))
+    rows = quota.get("rows") or []
+    if rows:
+        blocks.append(grid(("窗口", "剩余与重置"), rows))
+    else:
+        blocks.append(footer("服务端未返回可用额度窗口。"))
     return blocks
 
 

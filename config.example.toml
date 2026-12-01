@@ -5,6 +5,11 @@ bot_token = ""
 # 也兼容旧版单人写法 owner_id = 123456789，以及 [telegram] 分组写法。
 allowed_user_ids = [123456789]
 
+# 默认启动引擎："pi" 或 "codex"
+backend = "pi"
+# 如需同时在手机上切换 Pi 与 Codex，取消下面注释并配置对应 CLI 与目录：
+# backends = ["pi", "codex"]
+
 pi_bin = "pi"
 state_dir = "~/.local/state/pi-telegram-remote"
 # 可选：和 SSH 上的 Pi 使用相同的 agent_dir，勿填项目路径。
@@ -18,8 +23,18 @@ live_preview = false
 # [pi]
 # extra_args = []
 
+# 可选：Codex CLI 配置（启用 [codex] 或配置 backends = ["pi", "codex"] 后可用）
+# [codex]
+# bin = "codex"
+# home = "~/.codex"
+# approval_policy = "never"        # 可选：untrusted | on-failure | on-request | never
+# sandbox = "danger-full-access"   # 可选：read-only | workspace-write | danger-full-access
+# extra_args = []
+
 [[projects]]
 name = "demo"
 path = "/srv/workspaces/demo"
+# 可选：为单个项目指定默认引擎（"pi" 或 "codex"）
+# backend = "codex"
 # 如果桌面 Pi 显式设置了 --session-dir，在此填写该项目实际的会话目录。
 # session_dir = "/home/pi-user/.local/share/pi-demo-sessions"

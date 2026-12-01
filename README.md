@@ -1,10 +1,10 @@
 # pi-telegram-remote
 
-通过 Telegram 私聊，把同一台服务器上的 Pi Coding Agent 会话接到手机上。找任务、切项目、选模型和调推理强度都能点按钮；权限规则与 Takopi 保持一致——**桥接层不做工具拦截与文件审批，只要底层 Pi Agent 能执行的操作，在 Bot 里都可以直接执行**。
+通过 Telegram 私聊，把同一台服务器上的 **Pi Coding Agent** 与 **Codex CLI** 会话接到手机上（支持单引擎或双引擎实时切换）。找任务、切项目、选模型和调推理强度都能点按钮；权限规则与 Takopi 保持一致——**桥接层不做工具拦截与文件审批，只要底层 Agent 能执行的操作，在 Bot 里都可以直接执行**。
 
 ## 首次运行
 
-需要 Python **3.11+**、可运行并配置好模型的 **Pi Coding Agent**，以及可以出站访问 Telegram Bot API 的网络。不需要公网入站端口。桥接代码只依赖 Python 标准库；轻量桥接扩展仅用于转发公开思考摘要和 RPC 就绪握手。已用 Pi **1.1.0** 验证。
+需要 Python **3.11+**、可运行并配置好模型的 **Pi Coding Agent** 和/或 **Codex CLI**（`codex app-server --stdio`），以及可以出站访问 Telegram Bot API 的网络。不需要公网入站端口。桥接代码只依赖 Python 标准库；Pi 轻量桥接扩展仅用于转发公开思考摘要和 RPC 就绪握手，Codex 直接通过官方 `app-server` JSON-RPC 2.0 协议接入。已用 Pi **1.1.0** 与 Codex **0.165.0** 验证。
 
 **在 Mac 上试跑：** 准备好本机的 `config.toml`（填写 `bot_token` 和允许私聊的个人数字 ID `allowed_user_ids`，不是 Bot 的 ID），从终端执行 `./start-mac.command`，或在 Finder 双击该文件。配置文件已填 `bot_token` 时直接启动；留空时才回退读取环境变量 `TELEGRAM_BOT_TOKEN` 或提示终端输入。看到 `已验证 @...` 后，在手机私聊对应机器人，发 `/start`。如果配置的是仓库内的 `examples/mac-smoke` 试跑项目，可试「读取验收样例.md，把三项结果用表格发给我」。前台试跑时保持终端打开，按 `Ctrl+C` 停止。不要与 Takopi 或其他接收消息的服务同时使用一个 Bot。
 
@@ -36,17 +36,20 @@ python3 -m pi_remote --config /etc/pi-telegram-remote/config.toml run
 **已有普通 Pi 会话**：退出电脑端正在使用它的 Pi（仅关闭 SSH 窗口不一定会结束 tmux 中的进程）。在同一个服务账号、同一份配置下执行：
 
 ```bash
-python3 -m pi_remote sessions '配置校验'                 # 项目名、会话 ID、标题
+python3 -m pi_remote sessions '配置校验'                 # 项目名、引擎、会话 ID、标题
 python3 -m pi_remote handoff demo 会话ID --confirm-closed
+# 指定后端（同名或仅筛选其一）：
+python3 -m pi_remote handoff demo 会话ID --backend codex --confirm-closed
 ```
 
-手机发 **`继续：配置校验`**，看项目和最后一句，点「继续此任务」。恢复的是原工作目录、原会话文件和 Pi 当前保存的分支，不是把摘要粘贴到新对话。`handoff` 是你对“普通终端已退出”的明确确认，不会猜测或抢占一个正在运行的进程。交接后不要绕过锁再用裸 `pi` 打开同一会话。
+手机发 **`继续：配置校验`**，看项目和最后一句，点「继续此任务」。恢复的是原工作目录、原会话文件和当前保存的分支，不是把摘要粘贴到新对话。`handoff` 是你对“普通终端已退出”的明确确认，不会猜测或抢占一个正在运行的进程。交接后不要绕过锁再用裸 `pi` / `codex` 打开同一会话。
 
-**以后省掉手工交接**：通过下面的入口在电脑上使用 Pi。它按项目持锁，当前会话正常退出后自动释放；手机端用「释放给电脑」或 `/release` 交回。
+**以后省掉手工交接**：通过下面的入口在电脑上使用 Pi 或 Codex。它按项目持锁，当前会话正常退出后自动释放；手机端用「释放给电脑」或 `/release` 交回。
 
 ```bash
-python3 -m pi_remote desktop demo           # 电脑新建任务，可用 Pi 的 /name 命名
-python3 -m pi_remote desktop demo 会话ID     # 接续手机已经释放的原任务
+python3 -m pi_remote desktop demo                       # 电脑新建任务（按默认引擎）
+python3 -m pi_remote desktop demo --backend codex       # 指定以 Codex 启动
+python3 -m pi_remote desktop demo 会话ID                # 接续手机已经释放的原任务
 ```
 
 `desktop` 是人在本机操作的原生 Pi 终端，为这次启动的会话协调互斥，并不是 Telegram 命令。两端必须使用同一 `state_dir`；未通过包装入口的其他 Pi 进程不会遵守这把锁。
@@ -55,7 +58,8 @@ python3 -m pi_remote desktop demo 会话ID     # 接续手机已经释放的原�
 
 | 操作 | 效果 |
 |---|---|
-| 模型 / 推理强度 | 从 Pi 实时取选项；常用在前，支持翻页。运行中改设置只对下一项任务生效。 |
+| 模型 / 推理强度 | 从当前引擎实时取选项；常用在前，支持翻页。运行中改设置只对下一项任务生效。 |
+| 引擎切换 / 账户额度 | 同时启用 Pi 与 Codex 时，可在控制台或用 `/backend` 切换；Codex 支持在控制台、`/context` 和 `/quota` 查看 5h/周剩余额度与重置时间。 |
 | 上下文用量 / 压缩上下文 | 控制台、运行卡和完成报告直接显示上下文占比与进度条；可发 `/context` 查看详情与开关自动压缩，发 `/compact` 或 `/compact <保留重点>` 主动压缩上下文。 |
 | 历史任务 / 会话节点 | 按名称或部分名称搜索，同名按项目区分；可发 `/nodes` 或在控制台与报告中直接查看带工具目标、状态、耗时和压缩记录的重要节点，不会打断当前任务。 |
 | 新建任务 / 切项目 | 点「新建任务」选择任意已登记项目并开启新会话。 |

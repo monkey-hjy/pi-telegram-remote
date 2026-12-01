@@ -1,5 +1,6 @@
 import json
 import re
+import time
 
 # Best effort at the display boundary; not a replacement for an isolated account.
 PRIVATE = re.compile(
@@ -129,30 +130,44 @@ def visible_content(msg):
 TOOL_LABELS = {
     "bash": "执行命令",
     "powershell": "执行命令",
+    "commandExecution": "执行命令",
     "read": "读取文件",
     "write": "写入文件",
     "edit": "编辑文件",
+    "fileChange": "修改文件",
     "grep": "搜索内容",
     "find": "查找文件",
     "ls": "列出目录",
     "web_search": "联网搜索",
+    "webSearch": "联网搜索",
     "fetch": "抓取网页",
     "tool_search": "检索工具",
+    "imageView": "查看图片",
+    "imageGeneration": "生成图片",
+    "collabAgentToolCall": "协作代理",
+    "subAgentActivity": "子代理",
 }
 
 
 TOOL_SHORT_LABELS = {
     "bash": "运行",
     "powershell": "运行",
+    "commandExecution": "运行",
     "read": "读取",
     "write": "写入",
     "edit": "编辑",
+    "fileChange": "修改",
     "grep": "搜索",
     "find": "查找",
     "ls": "列目录",
     "web_search": "搜网",
+    "webSearch": "搜网",
     "fetch": "抓取",
     "tool_search": "检索",
+    "imageView": "看图",
+    "imageGeneration": "生图",
+    "collabAgentToolCall": "协作",
+    "subAgentActivity": "子代理",
 }
 
 
@@ -167,12 +182,22 @@ def tool_short_label(tool):
 def tool_target(tool, args):
     if not isinstance(args, dict):
         return ""
+    changes = args.get("changes")
+    if isinstance(changes, list) and changes:
+        paths = [
+            c.get("path")
+            for c in changes
+            if isinstance(c, dict) and isinstance(c.get("path"), str) and c.get("path").strip()
+        ]
+        if paths:
+            summary = paths[0] if len(paths) == 1 else f"{paths[0]} 等 {len(paths)} 个文件"
+            return brief(summary, 60)
     keys = (
         ("command", "path", "file_path", "pattern", "query", "url")
-        if tool in ("bash", "powershell")
+        if tool in ("bash", "powershell", "commandExecution")
         else ("pattern", "path", "file_path", "query", "command", "url")
         if tool in ("grep", "find")
-        else ("path", "file_path", "command", "pattern", "query", "url")
+        else ("path", "file_path", "command", "pattern", "query", "url", "prompt")
     )
     for k in keys:
         value = args.get(k)
@@ -278,4 +303,130 @@ def context_summary(usage, *, estimated_after=None, width=10):
         "estimated": estimated,
         "compact_line": f"{warn}{prefix}{pct_text} ({prefix}{tok_compact}/{win_compact}){suffix}",
         "detail_line": f"{warn}{prefix}{pct_text} ({prefix}{tokens:,} / {window:,}){suffix}",
+    }
+
+
+_SUMMARY_BOUNDARY = re.compile(r"[\s\S]*[。！？\n]|[\s\S]*[.!?](?=\s)")
+
+
+class PublicSummaryFilter:
+    """对模型公开思考摘要做句末边界截取与节流，避免在片段边界泄露半截凭据或高频刷屏。"""
+
+    def __init__(self, interval_ms: int = 1250):
+        self.interval_ms = interval_ms
+        self.key = ""
+        self.text = ""
+        self.published = ""
+        self.last = 0.0
+
+    def reset(self) -> None:
+        self.key = ""
+        self.text = ""
+        self.published = ""
+        self.last = 0.0
+
+    def accept_delta(
+        self, key: str, delta: str, *, now_ms: float | None = None
+    ) -> str | None:
+        if not isinstance(delta, str) or not delta:
+            return None
+        if now_ms is None:
+            now_ms = time.monotonic() * 1000.0
+        if key != self.key:
+            self.reset()
+            self.key = key
+        self.text = (self.text + delta)[:4096]
+        if now_ms - self.last < self.interval_ms:
+            return None
+        match = _SUMMARY_BOUNDARY.match(self.text)
+        if not match:
+            return None
+        display = match.group(0)
+        if not display.strip() or self.published == display:
+            return None
+        self.last = now_ms
+        self.published = display
+        return display
+
+    def accept_done(self, key: str, text: str, *, now_ms: float | None = None) -> str | None:
+        if not isinstance(text, str) or not text.strip():
+            return None
+        if now_ms is None:
+            now_ms = time.monotonic() * 1000.0
+        if key != self.key:
+            self.reset()
+            self.key = key
+        self.text = text[:4096]
+        if self.published == self.text:
+            return None
+        self.last = now_ms
+        self.published = self.text
+        return self.text
+
+
+def format_reset_time(ts, *, now=None) -> str:
+    """将重置时间戳格式化为相对倒计时 + 本地时间，例如 '2h15m 后 (18:30)'。"""
+    if type(ts) is not int or ts <= 0:
+        return ""
+    cur = time.time() if now is None else now
+    diff = int(ts - cur)
+    local_s = time.strftime("%m-%d %H:%M", time.localtime(ts))
+    if diff <= 0:
+        return f"即将重置 ({local_s})"
+    mins = (diff + 59) // 60
+    if mins < 60:
+        rel = f"{mins}m 后"
+    elif mins < 24 * 60:
+        h, m = divmod(mins, 60)
+        rel = f"{h}h{m:02d}m 后" if m else f"{h}h 后"
+    else:
+        d, rem_m = divmod(mins, 24 * 60)
+        h = rem_m // 60
+        rel = f"{d}天{h}h 后" if h else f"{d}天 后"
+    return f"{rel} ({local_s})"
+
+
+def quota_summary(quota, *, now=None) -> dict | None:
+    """将 Codex 账户额度结构格式化为控制台与详情面板可用的统一摘要。"""
+    if not isinstance(quota, dict):
+        return None
+    windows = quota.get("windows") or []
+    credits = quota.get("credits") if isinstance(quota.get("credits"), dict) else None
+    err = quota.get("error") or ""
+    if not windows and not credits and not err:
+        return None
+
+    compact_parts = []
+    detail_rows = []
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        rem = w.get("remainingPercent")
+        if type(rem) is not int:
+            continue
+        label = str(w.get("label") or "额度")
+        short = str(w.get("short_label") or label)
+        compact_parts.append(f"{short} 剩 {rem}%")
+        bar, _ = progress_bar(rem, 100, width=10)
+        reset_s = format_reset_time(w.get("resetsAt"), now=now)
+        val = f"{bar} 剩 {rem}%"
+        if reset_s:
+            val += f" · {reset_s}"
+        detail_rows.append((label, val))
+
+    if credits:
+        if credits.get("unlimited"):
+            compact_parts.append("Credits 无限")
+            detail_rows.append(("Credits 余额", "无限"))
+        elif credits.get("hasCredits") and credits.get("balance") is not None:
+            bal = str(credits["balance"]).strip()
+            compact_parts.append(f"余额 {bal}")
+            detail_rows.append(("Credits 余额", bal))
+
+    return {
+        "compact_line": " · ".join(compact_parts),
+        "rows": detail_rows,
+        "plan": str(quota.get("planType") or ""),
+        "ordinary_allowed": quota.get("ordinaryAllowed"),
+        "error": str(err),
     }
