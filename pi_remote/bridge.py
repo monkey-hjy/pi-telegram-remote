@@ -1630,6 +1630,11 @@ class Bridge:
                         ):
                             r.summary_rendered = time.monotonic()
                             await self.show_run(r)
+                    elif kind == "public_update":
+                        r.public_update = brief(e.get("text", ""), 800)
+                        if not r.active_tools:
+                            r.phase = "正在生成回复"
+                        await self.maybe_refresh_run(r)
                     elif kind == "preview":
                         r.draft = (r.draft + str(e.get("text", "")))[:9000]
                     elif kind == "usage_updated":

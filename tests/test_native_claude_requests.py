@@ -49,12 +49,16 @@ class LocalClaudeModel(BaseHTTPRequestHandler):
         self.reply(payload, "text/event-stream")
 
     def reply(self, payload, content_type):
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("request-id", "local-fixture")
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("request-id", "local-fixture")
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            # Native context counting can be cancelled when the run settles.
+            pass
 
 
 class ProxyToolModel(LocalClaudeModel):
@@ -114,6 +118,42 @@ class ProxyToolModel(LocalClaudeModel):
         return blocks
 
 
+class LiveProgressModel(LocalClaudeModel):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "count_tokens" in self.path:
+            self.reply(b'{"input_tokens":10}', "application/json")
+            return
+        self.server.requests.append(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def emit(event):
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+
+        emit({"type": "message_start", "message": {
+            "id": "live_message", "type": "message", "role": "assistant", "model": body["model"],
+            "content": [], "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 1000, "output_tokens": 0,
+                      "cache_read_input_tokens": 200, "cache_creation_input_tokens": 50},
+        }})
+        emit({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})
+        emit({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "private model reasoning"}})
+        if not self.server.continue_text.wait(10):
+            return
+        emit({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "fixture-signature"}})
+        emit({"type": "content_block_stop", "index": 0})
+        emit({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})
+        emit({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "已检查输入，正在整理结果。"}})
+        if not self.server.continue_result.wait(10):
+            return
+        emit({"type": "content_block_stop", "index": 1})
+        emit({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 12}})
+        emit({"type": "message_stop"})
+
+
 class BackgroundToolModel(ProxyToolModel):
     def response_blocks(self, number):
         if number == 1:
@@ -145,6 +185,66 @@ class BackgroundToolModel(ProxyToolModel):
 
 @unittest.skipUnless(shutil.which("claude"), "Claude CLI 未安装")
 class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_card_shows_thinking_public_text_usage_and_native_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            cfg, project = config(base)
+            cfg = replace(cfg, backend="claude", backends=("claude",))
+            native_config = base / "claude-config"
+            native_config.mkdir()
+            server = ThreadingHTTPServer(("127.0.0.1", 0), LiveProgressModel)
+            server.requests = []
+            server.continue_text = threading.Event()
+            server.continue_result = threading.Event()
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
+            worker.start()
+            (native_config / "settings.json").write_text(json.dumps({"model": "sonnet", "env": {
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+                "ANTHROPIC_AUTH_TOKEN": "PROXY_MANAGED",
+            }}))
+            env = {"PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(native_config),
+                   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "NO_PROXY": "127.0.0.1,localhost"}
+            state = State(cfg.state)
+            tg = FakeTelegram()
+            bridge = Bridge(cfg, state, tg, FakePi)
+            try:
+                with patch.dict(os.environ, env, clear=True):
+                    bridge.timer = asyncio.create_task(bridge.tick())
+                    await bridge.update(message("检查输入并说明结果"))
+                    run = bridge.run
+                    self.assertFalse(run.preview)
+                    await until(lambda: "模型正在思考" in tg.visible(run.card), 10)
+                    self.assertIs(bridge.run, run)
+                    self.assertEqual(run.usage["totalTokens"], 1250)
+                    self.assertGreater(run.context_usage["tokens"], 0)
+                    self.assertGreater(run.context_usage["contextWindow"], run.context_usage["tokens"])
+                    visible = tg.visible(run.card)
+                    self.assertIn("用量", visible)
+                    self.assertIn("上下文", visible)
+                    self.assertNotIn("未上报", visible)
+                    self.assertNotIn("private model reasoning", visible)
+                    server.continue_text.set()
+                    await until(lambda: "已检查输入，正在整理结果。" in tg.visible(run.card), 10)
+                    self.assertIs(bridge.run, run)
+                    self.assertIn("Claude 进展", tg.visible(run.card))
+                    server.continue_result.set()
+                    await until(lambda: bridge.run is None, 10)
+                    self.assertEqual(run.answer, "已检查输入，正在整理结果。")
+                    self.assertEqual(run.usage["totalTokens"], 1262)
+                    self.assertEqual(bridge.stats["tokens"]["total"], 1262)
+                    self.assertEqual(len(server.requests), 1)
+                    visible = "\n".join(tg.visible(m) for m in tg.messages)
+                    self.assertNotIn("private model reasoning", visible)
+                    self.assertNotIn("fixture-signature", visible)
+            finally:
+                server.continue_text.set()
+                server.continue_result.set()
+                await bridge.shutdown()
+                state.db.close()
+                await asyncio.to_thread(server.shutdown)
+                server.server_close()
+                worker.join()
+
     async def test_background_continuation_and_stop_use_native_lifecycle(self):
         for action in ("complete", "in_loop", "stop"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
@@ -259,11 +359,15 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(bridge.run, run, "tool completion must not finish the bridge run")
                     self.assertEqual((project.root / "proxy-proof.txt").read_text(), "proof=success\n")
                     await until(lambda: any(m.get("status") == "ok" for m in run.milestones))
+                    await until(lambda: run.usage.get("totalTokens") == 14)
+                    self.assertIsNotNone(run.context_usage)
+                    self.assertEqual(run.public_update, "开始写入文件。")
                     self.assertIn("写入", "\n".join(m["display"] for m in run.milestones))
                     server.continue_response.set()
                     await until(lambda: bridge.run is None, 20)
                     self.assertEqual(run.answer, "两步已完成")
                     self.assertEqual(run.turns, 3)
+                    self.assertEqual(run.usage["totalTokens"], 42)
                     self.assertEqual(run.model, "claude / proxy-upstream-model")
                     self.assertEqual(len(run.milestones), 2)
                     self.assertTrue(all(m["status"] == "ok" for m in run.milestones))
@@ -280,6 +384,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: bridge.run is None, 20)
                     self.assertEqual(bridge.sid, sid)
                     self.assertEqual(followup.turns, 1)
+                    self.assertEqual(followup.usage["totalTokens"], 14)
                     self.assertFalse(followup.milestones)
                     history = server.requests[-1]["messages"]
                     results = [block for m in history if m["role"] == "user"

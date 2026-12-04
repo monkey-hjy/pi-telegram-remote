@@ -30,6 +30,7 @@ class StreamProcess:
         self.fail = {}
         self.hold = set()
         self.clamp = False
+        self.context = {"totalTokens": 1234, "rawMaxTokens": 200000, "maxTokens": 180000, "percentage": 1}
 
     def emit(self, msg):
         self.stdout.feed_data((json.dumps(msg) + "\n").encode())
@@ -56,6 +57,8 @@ class StreamProcess:
             ]}
         elif kind == "get_settings":
             response["response"] = {"applied": {"model": self.model, "effort": self.effort}}
+        elif kind == "get_context_usage":
+            response["response"] = self.context
         elif kind == "apply_flag_settings":
             if not self.clamp:
                 self.effort = request["settings"]["effortLevel"]
@@ -151,6 +154,103 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret", visible)
         self.assertNotIn("不应重复收尾", visible)
 
+    async def test_live_thinking_phase_and_public_progress_without_preview(self):
+        run = await self.start()
+        self.assertFalse(run.preview)
+        self.process.emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "live"}}})
+        self.process.emit({"type": "stream_event", "event": {"type": "content_block_start",
+                           "content_block": {"type": "thinking", "thinking": "private chain"}}})
+        self.process.emit({"type": "stream_event", "event": {"type": "content_block_delta",
+                           "delta": {"type": "thinking_delta", "thinking": "private chain"}}})
+        await until(lambda: run.phase == "模型正在思考")
+        await self.bridge.show_run(run)
+        self.assertIn("模型正在思考", self.tg.visible(run.card))
+        self.process.emit({"type": "stream_event", "event": {"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "正在检查文件。"}}})
+        await until(lambda: run.public_update == "正在检查文件。")
+        await self.bridge.show_run(run)
+        visible = self.tg.visible(run.card)
+        self.assertIn("Claude 进展", visible)
+        self.assertIn("正在检查文件。", visible)
+        self.assertNotIn("private chain", visible)
+        self.assertEqual(run.answer, "")
+        self.process.result("检查完成")
+        await until(lambda: self.bridge.run is None)
+        visible = "\n".join(self.tg.visible(m) for m in self.tg.messages)
+        self.assertNotIn("private chain", visible)
+        self.assertNotIn("正在检查文件。", visible)
+
+    async def test_stream_usage_reconciles_snapshots_result_and_next_prompt(self):
+        run = await self.start()
+        first = {"input_tokens": 100, "output_tokens": 1,
+                 "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30}
+        self.process.emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1", "usage": first}}})
+        await until(lambda: run.usage.get("totalTokens") == 151)
+        for _ in range(2):
+            self.process.emit({"type": "stream_event", "event": {"type": "message_delta", "usage": {"output_tokens": 7}}})
+            self.process.emit({"type": "assistant", "message": {"id": "m1", "usage": first, "content": []}})
+        await until(lambda: run.usage.get("totalTokens") == 157)
+        self.process.emit({"type": "stream_event", "parent_tool_use_id": "child", "event": {
+            "type": "message_start", "message": {"id": "nested", "usage": {"input_tokens": 500}}}})
+        self.process.emit({"type": "stream_event", "event": {"type": "message_start", "message": {
+            "id": "m2", "usage": {"input_tokens": 200, "output_tokens": 0}}}})
+        self.process.emit({"type": "stream_event", "event": {"type": "message_delta", "usage": {"output_tokens": 9}}})
+        await until(lambda: run.usage.get("totalTokens") == 366)
+        self.assertIs(self.bridge.run, run)
+        await self.bridge.show_run(run)
+        self.assertIn("用量 366 tokens", self.tg.visible(run.card))
+        final = {"input_tokens": 310, "output_tokens": 16,
+                 "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30}
+        self.process.result("完成", usage=final)
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.usage["totalTokens"], 376)
+        self.assertEqual(self.bridge.stats["tokens"]["total"], 376)
+
+        next_run = await self.start("下一条")
+        self.process.emit({"type": "stream_event", "event": {"type": "message_start", "message": {
+            "id": "m3", "usage": {"input_tokens": 10, "output_tokens": 2}}}})
+        await until(lambda: next_run.usage.get("totalTokens") == 12)
+        self.process.result("继续完成", usage={"input_tokens": 10, "output_tokens": 4})
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(next_run.usage["totalTokens"], 14)
+        self.assertEqual(self.bridge.stats["tokens"]["total"], 390)
+
+    async def test_native_context_tracks_compaction_without_using_billed_total(self):
+        run = await self.start()
+        await until(lambda: run.context_usage is not None)
+        self.assertEqual(run.context_usage, {"tokens": 1234, "contextWindow": 200000, "percent": .617})
+        self.process.context = {"totalTokens": 900, "rawMaxTokens": 1000000, "maxTokens": 900000,
+                                "apiUsage": {"input_tokens": 99999999}}
+        await self.bridge.backend._refresh_context()
+        await until(lambda: run.context_usage["tokens"] == 900)
+        self.assertEqual(run.context_usage["contextWindow"], 1000000)
+        self.assertIsNone(run.usage.get("totalTokens"))
+        self.process.context = {"totalTokens": 800, "maxTokens": 180000}
+        await self.bridge.backend._refresh_context()
+        await until(lambda: run.context_usage["tokens"] == 800)
+        self.assertEqual(run.context_usage["contextWindow"], 180000)
+        self.process.context = ["unexpected optional response"]
+        await self.bridge.backend._refresh_context()
+        self.assertEqual(run.context_usage["tokens"], 800)
+        self.assertFalse(self.bridge.backend.dead)
+        await self.bridge.show_run(run)
+        self.assertIn("上下文", self.tg.visible(run.card))
+        self.process.result()
+        await until(lambda: self.bridge.run is None)
+
+    async def test_unsupported_context_is_optional_and_missing_usage_is_not_zero(self):
+        self.process.fail["get_context_usage"] = "Unsupported control request subtype: get_context_usage"
+        run = await self.start()
+        self.process.emit({"type": "assistant", "message": {"id": "no-usage", "content": [{"type": "text", "text": "仍可回复"}]}})
+        await until(lambda: run.public_update == "仍可回复")
+        self.assertFalse(self.bridge.backend._context_supported)
+        self.assertIsNone(run.context_usage)
+        self.assertNotIn("totalTokens", run.usage)
+        self.process.result("仍可回复", usage={})
+        await until(lambda: self.bridge.run is None)
+        self.assertNotIn("totalTokens", run.usage)
+        self.assertEqual(len([r for r in self.process.requests if r.get("request", {}).get("subtype") == "get_context_usage"]), 1)
+
     async def test_queued_prompt_starts_only_after_previous_result(self):
         first = await self.start()
         await self.bridge.update(message("排队消息"))
@@ -159,7 +259,8 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         self.process.result("第一条结束")
         await until(lambda: self.bridge.run is not None and self.bridge.run is not first)
         second = self.bridge.run
-        self.assertEqual(self.process.requests[-1]["message"]["content"], "排队消息")
+        users = [r for r in self.process.requests if r["type"] == "user"]
+        self.assertEqual(users[-1]["message"]["content"], "排队消息")
         self.process.result("队列回复")
         await until(lambda: self.bridge.run is None)
         self.assertEqual(second.answer, "队列回复")
@@ -328,7 +429,7 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
     async def test_stop_sends_interrupt_and_waits_for_native_result(self):
         run = await self.start()
         await self.bridge.stop(run.id)
-        self.assertEqual(self.process.requests[-1]["request"]["subtype"], "interrupt")
+        self.assertTrue(any(r.get("request", {}).get("subtype") == "interrupt" for r in self.process.requests))
         self.assertIs(self.bridge.run, run)
         self.process.result(None, subtype="error_during_execution", is_error=True, errors=["Interrupted"])
         await until(lambda: self.bridge.run is None)

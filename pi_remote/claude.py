@@ -9,6 +9,7 @@ from contextlib import suppress
 
 from .backend import CLAUDE_CAPABILITIES
 from .config import Refused
+from .text import PublicSummaryFilter, brief
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,10 @@ TOOL_NAMES = {
     "Read": "read", "Write": "write", "Edit": "edit", "Bash": "bash",
     "Grep": "grep", "Glob": "find", "WebSearch": "webSearch",
     "WebFetch": "fetch", "ToolSearch": "tool_search", "Agent": "subAgentActivity",
+}
+USAGE_FIELDS = {
+    "input_tokens": "input", "output_tokens": "output",
+    "cache_read_input_tokens": "cacheRead", "cache_creation_input_tokens": "cacheWrite",
 }
 
 
@@ -47,6 +52,15 @@ class Claude:
         self._have_result = False
         self._result_turns = 0
         self._reported_messages = 0
+        self._progress_filter = PublicSummaryFilter()
+        self._thinking_visible = False
+        self._stream_message_id = None
+        self._usage_completed = {}
+        self._usage_messages = {}
+        self._context_usage = None
+        self._context_supported = True
+        self._context_lock = asyncio.Lock()
+        self._context_task = None
         self.session_id = None
         self.session_file = None
         self.session_name = "未命名会话"
@@ -201,20 +215,42 @@ class Claude:
             event = msg.get("event") or {}
             delta = event.get("delta") or {}
             if event.get("type") == "message_start":
-                self._model_turn((event.get("message") or {}).get("id"))
-            elif event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
-                self.events.put_nowait({"type": "preview", "text": delta.get("text", "")})
+                message = event.get("message") or {}
+                self._stream_message_id = message.get("id")
+                self._model_turn(self._stream_message_id)
+                self._update_usage(self._stream_message_id, message.get("usage"))
+            elif event.get("type") == "message_delta":
+                self._update_usage(self._stream_message_id, event.get("usage"))
+            elif event.get("type") == "content_block_start":
+                if (event.get("content_block") or {}).get("type") in ("thinking", "redacted_thinking"):
+                    self._thinking_started()
+            elif event.get("type") == "content_block_delta":
+                if delta.get("type") == "thinking_delta":
+                    # Only report the phase; never forward private reasoning.
+                    self._thinking_started()
+                elif delta.get("type") == "text_delta":
+                    text = delta.get("text", "")
+                    self.events.put_nowait({"type": "preview", "text": text})
+                    visible = self._progress_filter.accept_delta(self._stream_message_id or "current", text)
+                    if visible:
+                        self.events.put_nowait({"type": "public_update", "text": brief(visible, 800)})
         elif kind == "assistant":
             message = msg.get("message") or {}
             mid = message.get("id")
             self._model_turn(mid)
+            self._update_usage(mid, message.get("usage"))
             if mid != self._assistant_id:
                 self._answer = []
                 self._assistant_id = mid
             self.model = message.get("model") or self.model
             for block in message.get("content", []):
+                if block.get("type") in ("thinking", "redacted_thinking"):
+                    self._thinking_started()
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
                     self._answer.append(block["text"])
+                    visible = self._progress_filter.accept_done(mid or "current", "\n\n".join(self._answer))
+                    if visible:
+                        self.events.put_nowait({"type": "public_update", "text": brief(visible, 800)})
                 elif block.get("type") == "tool_use":
                     tool_id = block.get("id")
                     if not isinstance(tool_id, str) or tool_id in self._tools:
@@ -245,18 +281,13 @@ class Claude:
             answer = msg.get("result")
             if not isinstance(answer, str) or not answer:
                 answer = "\n\n".join(self._answer)
-            usage = msg.get("usage") or {}
-            translated = {
-                dest: usage[src] for src, dest in (
-                    ("input_tokens", "input"), ("output_tokens", "output"),
-                    ("cache_read_input_tokens", "cacheRead"),
-                    ("cache_creation_input_tokens", "cacheWrite"),
-                ) if type(usage.get(src)) is int
-            }
+            self._complete_usage(msg.get("usage"))
             message = {
                 "role": "assistant", "provider": "claude", "model": self.model,
                 "content": [{"type": "text", "text": answer}] if answer else [],
-                "usage": translated,
+                # usage_updated is authoritative; adding it again here doubles
+                # tokens already displayed during streaming.
+                "usage": {},
                 "stopReason": "aborted" if self._aborting else "error" if failed else "stop",
             }
             if failed:
@@ -289,6 +320,8 @@ class Claude:
             "type": "agent_settled", "aborted": self._aborting, "turns": self._result_turns,
         })
         self._active = False
+        if self._context_task:
+            self._context_task.cancel()
 
     def _settle_if_idle(self):
         if not self._active or self._query_running or not self._have_result:
@@ -302,8 +335,93 @@ class Claude:
         if not isinstance(message_id, str) or not message_id or message_id in self._turn_messages:
             return
         self._turn_messages.add(message_id)
+        self._thinking_visible = False
         if len(self._turn_messages) > 1:
             self.events.put_nowait({"type": "turn_start"})
+
+    def _thinking_started(self):
+        if not self._thinking_visible:
+            self._thinking_visible = True
+            self.events.put_nowait({"type": "thinking_started"})
+
+    @staticmethod
+    def _usage_values(usage):
+        if not isinstance(usage, dict):
+            return {}
+        return {dest: usage[src] for src, dest in USAGE_FIELDS.items()
+                if type(usage.get(src)) is int and usage[src] >= 0}
+
+    def _query_usage(self):
+        total = {}
+        for usage in self._usage_messages.values():
+            for key, value in usage.items():
+                total[key] = total.get(key, 0) + value
+        return total
+
+    def _usage_total(self):
+        total = dict(self._usage_completed)
+        for key, value in self._query_usage().items():
+            total[key] = total.get(key, 0) + value
+        if total:
+            total["totalTokens"] = sum(total.values())
+        return total
+
+    def _emit_usage(self):
+        self.events.put_nowait({
+            "type": "usage_updated", "total": self._usage_total(),
+            "contextUsage": self._context_usage,
+        })
+
+    def _update_usage(self, message_id, usage):
+        values = self._usage_values(usage)
+        if not isinstance(message_id, str) or not message_id or not values:
+            return
+        current = self._usage_messages.setdefault(message_id, {})
+        # Stream deltas and final assistant blocks repeat cumulative counters
+        # for the same message. Older snapshots must not reset newer values.
+        for key, value in values.items():
+            current[key] = max(current.get(key, 0), value)
+        self._emit_usage()
+
+    def _complete_usage(self, usage):
+        values = self._query_usage()
+        values.update(self._usage_values(usage))
+        for key, value in values.items():
+            self._usage_completed[key] = self._usage_completed.get(key, 0) + value
+        self._usage_messages.clear()
+        self._stream_message_id = None
+        self._emit_usage()
+
+    async def _refresh_context(self):
+        if not self.proc or self.dead or not self._context_supported:
+            return
+        async with self._context_lock:
+            if self.dead or not self._context_supported:
+                return
+            try:
+                context = await self._send_control("get_context_usage", timeout=3)
+            except (Refused, OSError) as exc:
+                if "Unsupported control request subtype" in str(exc):
+                    self._context_supported = False
+                return
+            if not isinstance(context, dict):
+                return
+            tokens = context.get("totalTokens")
+            window = context.get("rawMaxTokens") or context.get("maxTokens")
+            if type(tokens) is int and tokens >= 0 and type(window) is int and window > 0:
+                # Native /context counts the current context, not cumulative
+                # billed tokens across the entire tool loop.
+                self._context_usage = {
+                    "tokens": tokens, "contextWindow": window,
+                    "percent": tokens * 100.0 / window,
+                }
+                if self._active:
+                    self._emit_usage()
+
+    async def _poll_context(self):
+        while self._active and not self.dead and self._context_supported:
+            await self._refresh_context()
+            await asyncio.sleep(5)
 
     async def get_state(self):
         if self.proc and not self.dead and self._settings_supported:
@@ -392,7 +510,11 @@ class Claude:
         pass
 
     async def get_stats(self):
-        return {"contextUsage": None}
+        await self._refresh_context()
+        tokens = self._usage_total()
+        if "totalTokens" in tokens:
+            tokens["total"] = tokens.pop("totalTokens")
+        return {"tokens": tokens, "contextUsage": self._context_usage}
 
     async def get_account_quota(self, *, refresh=True):
         return None
@@ -415,15 +537,23 @@ class Claude:
         self._have_result = False
         self._result_turns = 0
         self._reported_messages = 0
+        self._progress_filter.reset()
+        self._thinking_visible = False
+        self._stream_message_id = None
         self.events.put_nowait({"type": "turn_start"})
         try:
             await self._send({"type": "user", "message": {"role": "user", "content": text}})
         except BaseException:
             self._active = False
             raise
+        self._context_task = asyncio.create_task(self._poll_context())
         return {"handled": False}
 
     async def close(self):
+        if self._context_task:
+            self._context_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._context_task
         if self.proc and self.proc.returncode is None:
             with suppress(ProcessLookupError):
                 self.proc.terminate()
