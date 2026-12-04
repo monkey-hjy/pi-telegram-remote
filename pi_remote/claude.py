@@ -10,14 +10,12 @@ import time
 from pathlib import Path
 from dataclasses import dataclass
 
-from .backend import PI_CAPABILITIES
+from .backend import CLAUDE_CAPABILITIES
 from .config import Refused
 from .text import PublicSummaryFilter, brief
 
 log = logging.getLogger(__name__)
 
-# 使用 Pi 的 capabilities，因为 Claude Code 也支持 auto-compaction 且不需要账户额度展示
-CLAUDE_CAPABILITIES = PI_CAPABILITIES
 
 class Claude:
     capabilities = CLAUDE_CAPABILITIES
