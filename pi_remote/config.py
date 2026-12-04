@@ -5,8 +5,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-VALID_BACKENDS = ("pi", "codex", "agy")
-BACKEND_ALIASES = {"gemini": "agy"}
+VALID_BACKENDS = ("pi", "codex", "agy", "claude")
+BACKEND_ALIASES = {"gemini": "agy", "cc": "claude"}
 VALID_CODEX_APPROVALS = ("untrusted", "on-failure", "on-request", "never")
 VALID_CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 

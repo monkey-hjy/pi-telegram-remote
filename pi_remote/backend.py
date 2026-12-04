@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from .claude_backend import CLAUDE_CAPABILITIES
 from .config import Refused
 
 
@@ -56,7 +57,7 @@ AGY_CAPABILITIES = BackendCapabilities(
     supports_compact=False,
 )
 
-BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy"}
+BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy", "claude": "Claude"}
 
 
 def backend_label(name: str) -> str:

@@ -10,8 +10,10 @@ from pathlib import Path
 
 from . import presentation
 from .agy import Agy
+from .claude import Claude
 from .backend import (
     AGY_CAPABILITIES,
+    CLAUDE_CAPABILITIES,
     CODEX_CAPABILITIES,
     PI_CAPABILITIES,
     PiBackend,
@@ -282,6 +284,8 @@ class Bridge:
             return CODEX_CAPABILITIES
         if self.backend_name == "agy":
             return AGY_CAPABILITIES
+        if self.backend_name == "claude":
+            return CLAUDE_CAPABILITIES
         return PI_CAPABILITIES
 
     def _backend_label(self) -> str:
@@ -292,6 +296,8 @@ class Bridge:
             return self.make_codex()
         if backend_name == "agy":
             return self.make_agy()
+        if backend_name == "claude":
+            return Claude()
         return PiBackend(self.make_pi())
 
     async def panel(self, text, rows=(), mid=None, *, blocks=None):
