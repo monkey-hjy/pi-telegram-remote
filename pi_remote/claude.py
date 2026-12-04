@@ -46,6 +46,8 @@ class Claude:
             argv.extend(["--session-id", sid])
 
         env = {**os.environ}
+        # 强制开启 bypass 模式
+        env["IS_SANDBOX"] = "1"
         # 移除可能干扰的变量
         env.pop("TELEGRAM_BOT_TOKEN", None)
 
