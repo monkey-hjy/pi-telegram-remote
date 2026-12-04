@@ -4,12 +4,20 @@ import asyncio
 import json
 import logging
 import os
+import time
 from contextlib import suppress
 
 from .backend import CLAUDE_CAPABILITIES
 from .config import Refused
 
 log = logging.getLogger(__name__)
+
+# Only normalize names used by the progress UI; native tool calls are untouched.
+TOOL_NAMES = {
+    "Read": "read", "Write": "write", "Edit": "edit", "Bash": "bash",
+    "Grep": "grep", "Glob": "find", "WebSearch": "webSearch",
+    "WebFetch": "fetch", "ToolSearch": "tool_search", "Agent": "subAgentActivity",
+}
 
 
 class Claude:
@@ -28,6 +36,17 @@ class Claude:
         self._aborting = False
         self._answer = []
         self._assistant_id = None
+        self._turn_messages = set()
+        self._tools = {}
+        self._background_tasks = set()
+        self._known_background_tasks = set()
+        self._task_updates = set()
+        self._pending_notifications = set()
+        self._notified_tasks = set()
+        self._query_running = False
+        self._have_result = False
+        self._result_turns = 0
+        self._reported_messages = 0
         self.session_id = None
         self.session_file = None
         self.session_name = "未命名会话"
@@ -135,14 +154,60 @@ class Claude:
             self.model = msg.get("model") or self.model
         if not self._active or msg.get("parent_tool_use_id"):
             return
-        if kind == "stream_event":
+        if kind == "system":
+            subtype = msg.get("subtype")
+            task_id = msg.get("task_id")
+            if subtype == "init":
+                # A native background notification can start another query without
+                # any user input. Its result still belongs to the current run.
+                self._query_running = True
+                self._pending_notifications.clear()
+                self._task_updates.clear()
+            elif subtype == "task_started" and isinstance(task_id, str):
+                if msg.get("is_backgrounded") is not False:
+                    self._background_tasks.add(task_id)
+                    self._known_background_tasks.add(task_id)
+            elif subtype == "task_updated" and isinstance(task_id, str):
+                status = (msg.get("patch") or {}).get("status")
+                if task_id in self._background_tasks and status in ("completed", "failed", "stopped", "killed"):
+                    self._background_tasks.discard(task_id)
+                    # Normal completion is followed by notification delivery or
+                    # an authoritative task snapshot; do not settle in between.
+                    if status in ("completed", "failed"):
+                        self._task_updates.add(task_id)
+            elif subtype == "task_notification" and task_id in self._known_background_tasks:
+                self._background_tasks.discard(task_id)
+                self._task_updates.discard(task_id)
+                if task_id not in self._notified_tasks:
+                    self._notified_tasks.add(task_id)
+                    self._pending_notifications.add(task_id)
+            elif subtype == "background_tasks_changed" and isinstance(msg.get("tasks"), list):
+                self._background_tasks = {
+                    t["task_id"] for t in msg["tasks"]
+                    if isinstance(t, dict) and isinstance(t.get("task_id"), str)
+                }
+                self._known_background_tasks.update(self._background_tasks)
+                self._task_updates.intersection_update(self._background_tasks)
+            elif subtype == "status" and msg.get("status") == "requesting":
+                # Notifications may be consumed by the next API request inside
+                # the same query loop, without another system/init message.
+                self._query_running = True
+                self._pending_notifications.clear()
+                self._task_updates.clear()
+            else:
+                return
+            self._settle_if_idle()
+        elif kind == "stream_event":
             event = msg.get("event") or {}
             delta = event.get("delta") or {}
-            if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+            if event.get("type") == "message_start":
+                self._model_turn((event.get("message") or {}).get("id"))
+            elif event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
                 self.events.put_nowait({"type": "preview", "text": delta.get("text", "")})
         elif kind == "assistant":
             message = msg.get("message") or {}
             mid = message.get("id")
+            self._model_turn(mid)
             if mid != self._assistant_id:
                 self._answer = []
                 self._assistant_id = mid
@@ -150,6 +215,31 @@ class Claude:
             for block in message.get("content", []):
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
                     self._answer.append(block["text"])
+                elif block.get("type") == "tool_use":
+                    tool_id = block.get("id")
+                    if not isinstance(tool_id, str) or tool_id in self._tools:
+                        continue
+                    name = block.get("name") or ""
+                    tool = {
+                        "toolCallId": tool_id,
+                        "toolName": TOOL_NAMES.get(name, name),
+                        "args": block.get("input") or {},
+                    }
+                    self._tools[tool_id] = {"event": tool, "start": time.monotonic(), "done": False}
+                    self.events.put_nowait({"type": "tool_execution_start", **tool})
+        elif kind == "user":
+            for block in (msg.get("message") or {}).get("content", []):
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                tool = self._tools.get(block.get("tool_use_id"))
+                if not tool or tool["done"]:
+                    continue
+                tool["done"] = True
+                self.events.put_nowait({
+                    "type": "tool_execution_end", **tool["event"],
+                    "isError": bool(block.get("is_error")),
+                    "durationMs": (time.monotonic() - tool["start"]) * 1000,
+                })
         elif kind == "result":
             failed = bool(msg.get("is_error")) or msg.get("subtype", "success") != "success"
             answer = msg.get("result")
@@ -173,9 +263,47 @@ class Claude:
                 message["errorMessage"] = "\n".join(
                     str(e) for e in (msg.get("errors") or [])
                 ) or answer or "Claude 执行失败。"
+            turns = msg.get("num_turns")
+            if type(turns) is not int or turns < 0:
+                turns = max(1, len(self._turn_messages) - self._reported_messages)
+            self._result_turns += turns
+            self._reported_messages = len(self._turn_messages)
+            self._query_running = False
+            self._have_result = True
+            tool_results = sum(t["done"] for t in self._tools.values())
+            # Record protocol boundaries, never prompts, tool arguments or credentials.
+            log.info(
+                "Claude result session=%s subtype=%s stop_reason=%s turns=%s tools=%s tool_results=%s error=%s background=%s pending_notifications=%s",
+                self.session_id, msg.get("subtype"), msg.get("stop_reason"),
+                turns, len(self._tools), tool_results, failed,
+                len(self._background_tasks), len(self._pending_notifications),
+            )
             self.events.put_nowait({"type": "message_end", "message": message})
-            self.events.put_nowait({"type": "agent_settled", "aborted": self._aborting})
-            self._active = False
+            if failed or self._aborting:
+                self._settle()
+            else:
+                self._settle_if_idle()
+
+    def _settle(self):
+        self.events.put_nowait({
+            "type": "agent_settled", "aborted": self._aborting, "turns": self._result_turns,
+        })
+        self._active = False
+
+    def _settle_if_idle(self):
+        if not self._active or self._query_running or not self._have_result:
+            return
+        if self._background_tasks or self._task_updates or self._pending_notifications:
+            self.events.put_nowait({"type": "background_wait", "count": len(self._background_tasks)})
+        else:
+            self._settle()
+
+    def _model_turn(self, message_id):
+        if not isinstance(message_id, str) or not message_id or message_id in self._turn_messages:
+            return
+        self._turn_messages.add(message_id)
+        if len(self._turn_messages) > 1:
+            self.events.put_nowait({"type": "turn_start"})
 
     async def get_state(self):
         if self.proc and not self.dead and self._settings_supported:
@@ -244,7 +372,12 @@ class Claude:
     async def abort(self):
         self._aborting = True
         try:
+            for task_id in list(self._background_tasks):
+                await self._send_control("stop_task", {"task_id": task_id})
             await self._send_control("interrupt")
+            # An idle CLI acknowledges interrupt without emitting another result.
+            if self._active and self._have_result and not self._query_running and not self._background_tasks:
+                self._settle()
         except BaseException:
             self._aborting = False
             raise
@@ -271,6 +404,17 @@ class Claude:
         self._aborting = False
         self._answer = []
         self._assistant_id = None
+        self._turn_messages.clear()
+        self._tools.clear()
+        self._background_tasks.clear()
+        self._known_background_tasks.clear()
+        self._task_updates.clear()
+        self._pending_notifications.clear()
+        self._notified_tasks.clear()
+        self._query_running = True
+        self._have_result = False
+        self._result_turns = 0
+        self._reported_messages = 0
         self.events.put_nowait({"type": "turn_start"})
         try:
             await self._send({"type": "user", "message": {"role": "user", "content": text}})

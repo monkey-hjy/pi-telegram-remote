@@ -1612,6 +1612,13 @@ class Bridge:
                         r.active_tool_meta.clear()
                         r.nodes.append(f"第 {r.turns} 轮开始")
                         await self.maybe_refresh_run(r)
+                    elif kind == "background_wait":
+                        count = e.get("count", 0)
+                        r.phase = (
+                            f"等待 {self._backend_label()} 后台任务（{count} 个）"
+                            if count else f"等待 {self._backend_label()} 处理后台结果"
+                        )
+                        await self.maybe_refresh_run(r, force=True)
                     elif kind == "thinking_started":
                         r.phase = "模型正在思考"
                         await self.maybe_refresh_run(r)
@@ -1927,6 +1934,8 @@ class Bridge:
                         r.add_milestone("↻ 上下文摘要遇到波动，准备重试", important=True)
                         await self.maybe_refresh_run(r)
                     elif kind == "agent_settled":
+                        if type(e.get("turns")) is int and e["turns"] >= 0:
+                            r.turns = e["turns"]
                         status = (
                             "已停止"
                             if e.get("aborted")
@@ -2011,6 +2020,7 @@ class Bridge:
                 ctx=ctx,
                 quota=quota,
                 show_quota=caps.supports_quota_display,
+                completed_label=caps.completed_label,
             )
             try:
                 await self.tg.send_blocks(blocks)

@@ -659,10 +659,11 @@ def report(
     ctx=None,
     quota=None,
     show_quota=False,
+    completed_label="✓ 任务完成",
 ):
     # 严禁输出模型内部思考、公开思考摘要或未脱敏密钥；仅保留可观察事实与重要执行节点。
     label = {
-        "已完成": "✓ 任务完成",
+        "已完成": completed_label,
         "失败": "⚠ 任务失败",
         "已停止": "■ 任务已停止",
     }.get(status, status)

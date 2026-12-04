@@ -165,6 +165,143 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.answer, "队列回复")
         self.assertFalse(self.bridge.queue)
 
+    async def test_tool_progress_tracks_native_events_without_finishing_between_steps(self):
+        run = await self.start()
+        tool = {"type": "assistant", "message": {"id": "a1", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Write",
+             "input": {"file_path": "sample.txt", "content": "private payload"}},
+        ]}}
+        self.process.emit(tool)
+        self.process.emit(tool)
+        await until(lambda: "t1" in run.active_tools)
+        self.assertEqual(len(run.milestones), 1)
+        self.assertIs(self.bridge.run, run)
+        result = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "private tool output", "is_error": True},
+        ]}}
+        self.process.emit(result)
+        self.process.emit(result)
+        await until(lambda: not run.active_tools)
+        self.assertEqual(run.milestones[0]["status"], "error")
+        self.process.emit({"type": "assistant", "parent_tool_use_id": "nested", "message": {
+            "id": "child", "content": [{"type": "tool_use", "id": "childtool", "name": "Bash"}]}})
+        self.process.emit({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "a2"}}})
+        self.process.emit({"type": "assistant", "message": {"id": "a2", "content": [{"type": "text", "text": "无法写入"}]}})
+        await until(lambda: run.turns == 2)
+        self.assertIs(self.bridge.run, run)
+        self.process.result("无法写入", num_turns=2, stop_reason="end_turn")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.turns, 2)
+        self.assertEqual(len(run.milestones), 1)
+        visible = "\n".join(self.tg.visible(m) for m in self.tg.messages)
+        self.assertNotIn("private payload", visible)
+        self.assertNotIn("private tool output", visible)
+        self.assertIn("本轮回复结束", visible)
+
+    async def test_native_end_turn_does_not_claim_task_done_or_inject_continue(self):
+        run = await self.start("执行多步任务")
+        with self.assertLogs("pi_remote.claude", level="INFO") as logs:
+            self.process.result("第一步完成，接下来我会继续。", num_turns=1, stop_reason="end_turn")
+            await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "第一步完成，接下来我会继续。")
+        self.assertIn("stop_reason=end_turn turns=1 tools=0 tool_results=0", "\n".join(logs.output))
+        self.assertEqual(len([r for r in self.process.requests if r["type"] == "user"]), 1)
+        visible = "\n".join(self.tg.visible(m) for m in self.tg.messages)
+        self.assertIn("本轮回复结束", visible)
+        self.assertNotIn("任务完成", visible)
+
+    async def test_background_result_waits_for_native_continuation_before_queue(self):
+        run = await self.start("执行后台任务")
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "bg1"})
+        self.process.result("已开始，稍后继续", num_turns=2)
+        await until(lambda: run.answer == "已开始，稍后继续")
+        self.assertIs(self.bridge.run, run)
+        self.assertIn("后台任务", run.phase)
+        await self.bridge.update(message("排队消息"))
+        self.assertEqual(len([r for r in self.process.requests if r["type"] == "user"]), 1)
+
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "bg1",
+                           "patch": {"status": "completed"}})
+        self.process.emit({"type": "system", "subtype": "task_notification", "task_id": "bg1", "status": "completed"})
+        self.process.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        await until(lambda: "处理后台结果" in run.phase)
+        self.assertIs(self.bridge.run, run)
+        self.process.emit({"type": "system", "subtype": "init"})
+        self.process.result("后台结果已验证", num_turns=1)
+        await until(lambda: self.bridge.run is not None and self.bridge.run is not run)
+        self.assertEqual(run.answer, "后台结果已验证")
+        self.assertEqual(run.turns, 3)
+        self.assertEqual(run.usage["totalTokens"], 52)
+        self.assertEqual([r["message"]["content"] for r in self.process.requests if r["type"] == "user"],
+                         ["执行后台任务", "排队消息"])
+        self.process.result("队列完成")
+        await until(lambda: self.bridge.run is None)
+
+    async def test_background_completion_during_query_does_not_lose_queued_notification(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "fast"})
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "fast",
+                           "patch": {"status": "completed"}})
+        self.process.result("第一段结束", num_turns=2)
+        await until(lambda: run.answer == "第一段结束")
+        self.assertIs(self.bridge.run, run)
+        self.process.emit({"type": "system", "subtype": "task_notification", "task_id": "fast", "status": "completed"})
+        self.process.emit({"type": "system", "subtype": "init"})
+        # Replayed task notifications must not keep the run open forever.
+        self.process.emit({"type": "system", "subtype": "task_notification", "task_id": "fast", "status": "completed"})
+        self.process.result("后续完成", num_turns=1)
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "后续完成")
+        self.assertEqual(run.turns, 3)
+
+    async def test_foreground_task_and_killed_background_do_not_require_notification(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "foreground", "is_backgrounded": False})
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "foreground", "patch": {"status": "completed"}})
+        self.process.emit({"type": "system", "subtype": "task_notification", "task_id": "foreground", "status": "completed"})
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "killed"})
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "killed", "patch": {"status": "killed"}})
+        self.process.result("已结束")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "已结束")
+
+    async def test_background_notification_consumed_in_same_query(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "bg"})
+        self.process.emit({"type": "system", "subtype": "task_notification", "task_id": "bg", "status": "completed"})
+        self.process.emit({"type": "system", "subtype": "status", "status": "requesting"})
+        self.process.result("同一轮已处理后台结果", num_turns=3)
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "同一轮已处理后台结果")
+        self.assertEqual(run.turns, 3)
+
+    async def test_background_snapshot_clears_terminal_task_without_notification(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "silent"})
+        self.process.result("已处理", num_turns=2)
+        await until(lambda: run.answer == "已处理")
+        self.assertIs(self.bridge.run, run)
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "silent", "patch": {"status": "completed"}})
+        self.process.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "已处理")
+
+    async def test_stop_while_waiting_for_background_stops_native_task(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "bg1"})
+        self.process.result("已启动后台任务")
+        await until(lambda: run.answer == "已启动后台任务")
+        self.process.hold.add("stop_task")
+        stopping = asyncio.create_task(self.bridge.stop(run.id))
+        await until(lambda: self.process.requests[-1].get("request", {}).get("subtype") == "stop_task")
+        request = self.process.requests[-1]
+        self.assertEqual(request["request"]["task_id"], "bg1")
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "bg1", "patch": {"status": "killed"}})
+        self.process.emit({"type": "control_response", "response": {"subtype": "success", "request_id": request["request_id"]}})
+        await stopping
+        await until(lambda: self.bridge.run is None)
+        self.assertIn("已停止", "\n".join(self.tg.visible(m) for m in self.tg.messages))
+
     async def test_result_without_text_uses_final_assistant_blocks(self):
         run = await self.start()
         for mid, text in (("old", "准备中"), ("final", "段落一"), ("final", "段落二")):

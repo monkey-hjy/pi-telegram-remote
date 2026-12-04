@@ -16,6 +16,7 @@ class BackendCapabilities:
     supports_account_quota: bool = False
     supports_quota_display: bool = False
     supports_compact: bool = True
+    completed_label: str = "✓ 任务完成"
 
 
 PI_CAPABILITIES = BackendCapabilities(
@@ -66,6 +67,7 @@ CLAUDE_CAPABILITIES = BackendCapabilities(
     supports_account_quota=False,
     supports_quota_display=False,
     supports_compact=False,
+    completed_label="✓ 本轮回复结束",
 )
 
 BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy", "claude": "Claude"}
