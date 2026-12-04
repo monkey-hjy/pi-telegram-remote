@@ -104,6 +104,37 @@ class Claude:
             "backend": "claude",
         }
 
+    async def get_available_models(self):
+        return [("claude", "sonnet"), ("claude", "opus")]
+
+    async def get_available_thinking_levels(self):
+        return ["0", "1"]
+
+    async def set_model(self, provider, model_id):
+        self.model = model_id
+        return await self.get_state()
+
+    async def set_thinking_level(self, level):
+        return await self.get_state()
+
+    async def set_session_name(self, name: str):
+        self.session_name = name
+
+    async def steer(self, text: str):
+        await self._send({"type": "steer", "message": text})
+
+    async def abort(self):
+        await self._send_control("abort")
+
+    async def compact(self, instructions: str = "", *, timeout: int = 180):
+        return {"summary": "Claude Code 自动管理会话上下文"}
+
+    async def get_messages(self):
+        return []
+
+    async def handle_ui_request(self, event: dict):
+        pass
+
     async def get_stats(self):
         return {"contextUsage": None}
 
@@ -116,5 +147,9 @@ class Claude:
 
     async def close(self):
         if self.proc:
-            self.proc.terminate()
+            try:
+                self.proc.terminate()
+                await self.proc.wait()
+            except:
+                pass
         return True
