@@ -59,13 +59,13 @@ AGY_CAPABILITIES = BackendCapabilities(
 CLAUDE_CAPABILITIES = BackendCapabilities(
     name="claude",
     label="Claude",
-    supports_auto_compaction_toggle=True,
+    supports_auto_compaction_toggle=False,
     supports_compact_cancel=False,
     supports_session_name=True,
-    supports_steer=True,
+    supports_steer=False,
     supports_account_quota=False,
     supports_quota_display=False,
-    supports_compact=True,
+    supports_compact=False,
 )
 
 BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy", "claude": "Claude"}

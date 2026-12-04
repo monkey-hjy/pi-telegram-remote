@@ -1,0 +1,269 @@
+"""Claude stream-json responses must complete the real Telegram bridge lifecycle."""
+
+import asyncio
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from pi_remote.backend import model_key
+from pi_remote.bridge import Bridge
+from pi_remote.claude import Claude
+from pi_remote.config import Refused
+from pi_remote.state import State
+from tests.support import FakePi, FakeTelegram, click, config, message, until
+
+
+LEVELS = ["low", "medium", "high", "xhigh", "max"]
+
+
+class StreamProcess:
+    def __init__(self):
+        self.returncode = None
+        self.stdout = asyncio.StreamReader()
+        self.stdin = self
+        self.requests = []
+        self.effort = "max"
+        self.model = "claude-opus-test"
+        self.fail = {}
+        self.hold = set()
+        self.clamp = False
+
+    def emit(self, msg):
+        self.stdout.feed_data((json.dumps(msg) + "\n").encode())
+
+    def write(self, data):
+        msg = json.loads(data)
+        self.requests.append(msg)
+        if msg["type"] != "control_request":
+            return
+        request = msg["request"]
+        kind = request["subtype"]
+        if kind in self.hold:
+            return
+        response = {"subtype": "success", "request_id": msg["request_id"]}
+        if kind in self.fail:
+            response.update(subtype="error", error=self.fail[kind])
+        elif kind == "initialize":
+            response["response"] = {"models": [
+                {"value": "opus", "resolvedModel": "claude-opus-test",
+                 "supportsEffort": True, "supportedEffortLevels": LEVELS},
+                {"value": "sonnet", "resolvedModel": "claude-sonnet-test",
+                 "supportsEffort": True, "supportedEffortLevels": LEVELS[:3]},
+                {"value": "blocked", "disabled": True},
+            ]}
+        elif kind == "get_settings":
+            response["response"] = {"applied": {"model": self.model, "effort": self.effort}}
+        elif kind == "apply_flag_settings":
+            if not self.clamp:
+                self.effort = request["settings"]["effortLevel"]
+        elif kind == "set_model":
+            self.model = "claude-" + request["model"] + "-test"
+            self.effort = "high"
+        self.emit({"type": "control_response", "response": response})
+
+    async def drain(self):
+        await asyncio.sleep(0)
+
+    def terminate(self):
+        self.returncode = 0
+        self.stdout.feed_eof()
+
+    kill = terminate
+
+    async def wait(self):
+        return self.returncode
+
+    def result(self, text="正常回复", **extra):
+        self.emit({
+            "type": "result", "subtype": "success", "is_error": False,
+            "result": text, "usage": {"input_tokens": 11, "output_tokens": 7,
+                "cache_read_input_tokens": 5, "cache_creation_input_tokens": 3},
+            **extra,
+        })
+
+
+class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        cfg, self.project = config(Path(temp.name).resolve())
+        self.cfg = replace(cfg, backend="claude", backends=("claude",))
+        self.state = State(self.cfg.state)
+        self.addCleanup(self.state.db.close)
+        self.tg = FakeTelegram()
+        self.bridge = Bridge(self.cfg, self.state, self.tg, FakePi)
+        self.process = StreamProcess()
+        self.spawn = patch("pi_remote.claude.asyncio.create_subprocess_exec", return_value=self.process)
+        self.spawn_mock = self.spawn.start()
+        self.addCleanup(self.spawn.stop)
+        self.addAsyncCleanup(self.bridge.shutdown)
+
+    async def start(self, text="你好"):
+        await self.bridge.update(message(text))
+        self.assertIsNotNone(self.bridge.run)
+        return self.bridge.run
+
+    async def test_delayed_result_reaches_telegram_and_next_turn(self):
+        first = await self.start()
+        await asyncio.sleep(0.02)
+        self.assertIs(self.bridge.run, first)
+        self.assertNotIn("未启动模型", self.tg.visible(first.card))
+        user = next(r for r in self.process.requests if r["type"] == "user")
+        self.assertEqual(user["message"]["content"], "你好")
+        argv = self.spawn_mock.call_args.args
+        self.assertNotIn("--effort", argv)
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--append-system-prompt", argv)
+
+        self.process.result("第一条正常回复")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(first.answer, "第一条正常回复")
+        self.assertEqual(first.usage["totalTokens"], 26)
+        self.assertIn("第一条正常回复", "\n".join(self.tg.visible(m) for m in self.tg.messages))
+
+        second = await self.start("第二条")
+        self.process.result("第二条正常回复")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(second.answer, "第二条正常回复")
+        self.assertEqual(second.turns, 1)
+
+    async def test_assistant_result_no_duplicate_or_private_thinking(self):
+        run = await self.start()
+        self.process.emit({"type": "stream_event", "event": {
+            "type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "secret"}}})
+        self.process.emit({"type": "stream_event", "event": {
+            "type": "content_block_delta", "delta": {"type": "text_delta", "text": "公开回复"}}})
+        self.process.emit({"type": "assistant", "message": {
+            "id": "a1", "model": "claude-opus-test", "content": [
+                {"type": "thinking", "thinking": "secret"}, {"type": "text", "text": "公开回复"}],
+            "usage": {"input_tokens": 11, "output_tokens": 7}}})
+        await until(lambda: run.draft == "公开回复")
+        self.assertIs(self.bridge.run, run)
+        self.process.result("公开回复")
+        self.process.result("不应重复收尾")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "公开回复")
+        self.assertEqual(run.usage["totalTokens"], 26)
+        visible = "\n".join(self.tg.visible(m) for m in self.tg.messages)
+        self.assertNotIn("secret", visible)
+        self.assertNotIn("不应重复收尾", visible)
+
+    async def test_queued_prompt_starts_only_after_previous_result(self):
+        first = await self.start()
+        await self.bridge.update(message("排队消息"))
+        self.assertIs(self.bridge.run, first)
+        self.assertEqual(len([r for r in self.process.requests if r["type"] == "user"]), 1)
+        self.process.result("第一条结束")
+        await until(lambda: self.bridge.run is not None and self.bridge.run is not first)
+        second = self.bridge.run
+        self.assertEqual(self.process.requests[-1]["message"]["content"], "排队消息")
+        self.process.result("队列回复")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(second.answer, "队列回复")
+        self.assertFalse(self.bridge.queue)
+
+    async def test_result_without_text_uses_final_assistant_blocks(self):
+        run = await self.start()
+        for mid, text in (("old", "准备中"), ("final", "段落一"), ("final", "段落二")):
+            self.process.emit({"type": "assistant", "message": {
+                "id": mid, "content": [{"type": "text", "text": text}]}})
+        self.process.emit({"type": "assistant", "parent_tool_use_id": "nested", "message": {
+            "id": "child", "content": [{"type": "text", "text": "子任务内容"}]}})
+        self.process.result(None)
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "段落一\n\n段落二")
+
+    async def test_error_result_and_disconnect_do_not_report_success(self):
+        run = await self.start()
+        self.process.result(None, subtype="error_during_execution", is_error=True, errors=["上游拒绝"])
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.error, "上游拒绝")
+        self.assertIn("失败", "\n".join(self.tg.visible(m) for m in self.tg.messages))
+        await self.start("断开测试")
+        self.process.terminate()
+        await until(lambda: self.bridge.run is None)
+        self.assertTrue(self.bridge.backend.dead)
+        self.assertIn("中断", "\n".join(self.tg.visible(m) for m in self.tg.messages))
+
+    async def test_stop_sends_interrupt_and_waits_for_native_result(self):
+        run = await self.start()
+        await self.bridge.stop(run.id)
+        self.assertEqual(self.process.requests[-1]["request"]["subtype"], "interrupt")
+        self.assertIs(self.bridge.run, run)
+        self.process.result(None, subtype="error_during_execution", is_error=True, errors=["Interrupted"])
+        await until(lambda: self.bridge.run is None)
+        self.assertIn("已停止", "\n".join(self.tg.visible(m) for m in self.tg.messages))
+
+    async def test_native_levels_menu_and_model_switch_apply_real_controls(self):
+        await self.bridge.ensure()
+        backend = self.bridge.backend
+        self.assertEqual(self.bridge.info["thinkingLevel"], "max")
+        self.assertEqual(await backend.get_available_models(), [("claude", "opus"), ("claude", "sonnet")])
+        await self.bridge.levels(None)
+        mid = self.tg.counter
+        buttons = [b["text"] for row in self.tg.messages[mid]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(buttons, ["low", "medium", "high", "xhigh", "✓ max", "返回"])
+        await self.bridge.update(click(self.tg.button(mid, "xhigh"), mid))
+        self.assertEqual(self.process.effort, "xhigh")
+        self.assertEqual(self.bridge.info["thinkingLevel"], "xhigh")
+        await self.bridge.configure("model", ("claude", "sonnet"))
+        self.assertEqual(model_key(self.bridge.info["model"]), ("claude", "claude-sonnet-test"))
+        self.assertEqual(await backend.get_available_thinking_levels(), LEVELS[:3])
+
+    async def test_rejected_or_clamped_effort_is_not_reported_as_success(self):
+        await self.bridge.ensure()
+        backend = self.bridge.backend
+        self.process.fail["apply_flag_settings"] = "effort denied"
+        with self.assertRaisesRegex(Refused, "effort denied"):
+            await backend.set_thinking_level("low")
+        self.assertEqual((await backend.get_state())["thinkingLevel"], "max")
+        self.process.fail.clear()
+        self.process.clamp = True
+        with self.assertRaisesRegex(Refused, "实际为 max"):
+            await backend.set_thinking_level("low")
+        with self.assertRaises(Refused):
+            await backend.set_thinking_level("1")
+
+    async def test_control_waits_for_ack_and_rejects_on_disconnect(self):
+        await self.bridge.ensure()
+        backend = self.bridge.backend
+        self.process.hold.add("apply_flag_settings")
+        task = asyncio.create_task(backend.set_thinking_level("low"))
+        await until(lambda: any(r.get("request", {}).get("subtype") == "apply_flag_settings" for r in self.process.requests))
+        self.assertFalse(task.done())
+        self.assertEqual(backend.thinking_level, "max")
+        self.process.terminate()
+        with self.assertRaisesRegex(Refused, "断开"):
+            await task
+
+    async def test_initialize_failure_cleans_up_process(self):
+        self.process.fail["initialize"] = "initialize denied"
+        with self.assertRaisesRegex(Refused, "initialize denied"):
+            await self.bridge.ensure()
+        self.assertEqual(self.process.returncode, 0)
+        self.assertIsNone(self.bridge.backend)
+
+    async def test_control_timeout_clears_waiter_and_malformed_stream_disconnects(self):
+        await self.bridge.ensure()
+        backend = self.bridge.backend
+        self.process.hold.add("get_settings")
+        with self.assertRaisesRegex(Refused, "未确认"):
+            await backend._send_control("get_settings", timeout=0.01)
+        self.assertFalse(backend._pending)
+        self.process.hold.clear()
+        await self.start()
+        self.process.stdout.feed_data(b'{"type":"stream_event","event":1}\n')
+        await until(lambda: self.bridge.run is None)
+        self.assertTrue(backend.dead)
+
+    async def test_older_cli_without_settings_can_reply_but_cannot_fake_effort(self):
+        self.process.fail["get_settings"] = "Unsupported control request subtype: get_settings"
+        run = await self.start()
+        self.assertNotIn("thinkingLevel", self.bridge.info)
+        self.assertEqual(await self.bridge.backend.get_available_thinking_levels(), [])
+        self.process.result("旧版仍可回复")
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "旧版仍可回复")
