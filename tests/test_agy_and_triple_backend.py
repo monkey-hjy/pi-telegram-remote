@@ -70,6 +70,9 @@ for raw in sys.stdin:
     method = msg.get("method")
     rid = msg.get("id")
     params = msg.get("params") or {}
+    if "clientInfo" in params or "systemPrompt" in json.dumps(params):
+        emit({"id": rid, "error": {"code": -32602, "message": "Unexpected client identity or prompt override"}})
+        continue
     if method == "initialize":
         emit({
             "jsonrpc": "2.0",
@@ -845,7 +848,6 @@ path = "{root}"
                             "params": {
                                 "protocolVersion": 1,
                                 "clientCapabilities": {},
-                                "clientInfo": {"name": "test", "version": "0.1"},
                             },
                         }
                     )

@@ -9,7 +9,6 @@ import time
 import uuid
 from pathlib import Path
 
-from .backend import MOBILE_INSTRUCTIONS
 from .config import Refused
 from .text import brief
 
@@ -21,7 +20,6 @@ REQUIRED_FLAGS = [
     "--extension",
     "--session-id",
     "--session-dir",
-    "--append-system-prompt",
 ]
 STREAM_EVENTS = {
     "tool_execution_update",
@@ -74,8 +72,6 @@ class Pi:
             "--extension",
             str(EXT),
             *config.pi_extra_args,
-            "--append-system-prompt",
-            MOBILE_INSTRUCTIONS,
             "--session-dir",
             str(project.sessions),
             *(["--session", str(file)] if file else ["--session-id", sid]),

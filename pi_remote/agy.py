@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = pty = termios = None  # type: ignore[assignment]
 
-from .backend import AGY_CAPABILITIES, MOBILE_INSTRUCTIONS
+from .backend import AGY_CAPABILITIES
 from .config import Refused
 from .text import PublicSummaryFilter, brief
 
@@ -577,18 +577,12 @@ class Agy:
                 {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": {
-                        "name": "pi-telegram-remote",
-                        "title": "Pi Telegram Remote",
-                        "version": "0.1.0",
-                    },
                 },
                 timeout=15,
             )
             base_params = {
                 "cwd": str(project.root),
                 "mcpServers": [],
-                "_meta": {"antigravity": {"systemPrompt": {"append": MOBILE_INSTRUCTIONS}}},
             }
             if file is not None:
                 res = await self._resume_or_load(sid, base_params)
@@ -1448,7 +1442,6 @@ async def list_agy_sessions(cfg, projects, query: str = "") -> list[dict]:
             {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": {"name": "pi-telegram-remote", "version": "0.1.0"},
             },
         )
         seen: set[str] = set()

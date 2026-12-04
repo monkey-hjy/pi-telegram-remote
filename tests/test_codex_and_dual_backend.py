@@ -42,6 +42,9 @@ for raw in sys.stdin:
     method = msg.get("method")
     rid = msg.get("id")
     params = msg.get("params") or {}
+    if "developerInstructions" in params or "baseInstructions" in params:
+        emit({"id": rid, "error": {"code": -32602, "message": "Unexpected instruction override"}})
+        continue
     if method == "initialized":
         continue
     if method == "initialize":
@@ -331,6 +334,17 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def tap(self, mid, label):
         await self.b.update(click(self.tg.button(mid, label), mid))
+
+    async def test_unsupported_identity_handshake_stops_before_starting_a_thread(self):
+        self.mock_script.write_text(MOCK_CODEX_SERVER.replace(
+            "mock-codex/0.165.0", "codex-backend/0.164.0 (codex-backend; )"
+        ))
+        backend = Codex()
+        with self.st.lease(self.root) as lease:
+            with self.assertRaisesRegex(Refused, "保留原生客户端标识"):
+                await backend.start(self.cfg, self.p, "ignored", None, lease)
+        self.assertEqual(backend.thread_id, "")
+        self.assertIsNotNone(backend.proc.returncode)
 
     async def test_codex_full_turn_models_compact_and_switch_to_pi(self):
         # 1. 打开控制台，验证 Codex 标签与引擎切换按钮

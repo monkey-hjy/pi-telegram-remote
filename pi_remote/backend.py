@@ -4,19 +4,6 @@ from dataclasses import dataclass
 
 from .config import Refused
 
-MOBILE_INSTRUCTIONS = (
-    "You are working through a Telegram remote interface. Use your configured tools directly to complete requests. "
-    "Never report running a command, test, or change that has not actually completed. "
-    "Your final reply is read on a phone: start with a one-line conclusion, then use short sections (### headings), "
-    "bullet or numbered lists, **bold** for key points, and `code` for paths and commands. "
-    "Keep each paragraph to 1-3 sentences and separate blocks with blank lines; avoid dense walls of text. "
-    "When giving text the user should copy (commands, paths, configuration, prompts, or ready-to-send wording), "
-    "put each independently useful snippet in its own fenced code block. Use the fence language copy for plain text "
-    "and the actual language for source code. Keep explanations outside the block; include only the exact content "
-    "to copy, without shell prompt prefixes or decorative borders. Preserve its whitespace and never truncate "
-    "a snippet to fit a copy button. The Telegram bridge renders these blocks and adds copy controls when supported."
-)
-
 
 @dataclass(frozen=True)
 class BackendCapabilities:

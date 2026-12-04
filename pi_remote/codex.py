@@ -8,7 +8,7 @@ import os
 import time
 from pathlib import Path
 
-from .backend import CODEX_CAPABILITIES, MOBILE_INSTRUCTIONS
+from .backend import CODEX_CAPABILITIES
 from .config import Refused
 from .text import PublicSummaryFilter, brief, tool_desc, tool_label, tool_short_label, tool_target
 
@@ -80,18 +80,22 @@ class Codex:
         )
         self.reader = asyncio.create_task(self._read())
         try:
-            await self.rpc(
+            initialized = await self.rpc(
                 "initialize",
                 {
                     "clientInfo": {
-                        "name": "pi-telegram-remote",
-                        "title": "Pi Telegram Remote",
-                        "version": "0.1.0",
+                        # Codex's non-originating backend handshake preserves its
+                        # native originator/User-Agent without adding a suffix.
+                        # Both name and version are required by the protocol.
+                        "name": "codex-backend",
+                        "version": "",
                     },
                     "capabilities": {"experimentalApi": True},
                 },
                 timeout=15,
             )
+            if "codex-backend" in str(initialized.get("userAgent") or ""):
+                raise Refused("当前 Codex 不支持保留原生客户端标识的握手，请升级 Codex。")
             await self._send({"jsonrpc": "2.0", "method": "initialized"})
             await self._refresh_models()
 
@@ -101,7 +105,6 @@ class Codex:
                     "cwd": str(project.root),
                     "approvalPolicy": self.approval_policy,
                     "sandbox": self.sandbox,
-                    "developerInstructions": MOBILE_INSTRUCTIONS,
                 }
                 if file:
                     params["path"] = str(file)
@@ -113,7 +116,6 @@ class Codex:
                         "cwd": str(project.root),
                         "approvalPolicy": self.approval_policy,
                         "sandbox": self.sandbox,
-                        "developerInstructions": MOBILE_INSTRUCTIONS,
                     },
                     timeout=20,
                 )

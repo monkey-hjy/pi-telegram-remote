@@ -239,7 +239,9 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("桌面记录：之前失败的是 alpha", request)
                     self.assertIn("先修复配置", request)
                     self.assertIn("继续上次的工作", request)
-                    self.assertIn("fence language copy", request)
+                    self.assertNotIn("fence language copy", request)
+                    self.assertNotIn("Telegram remote interface", request)
+                    self.assertNotIn("Your final reply is read on a phone", request)
                     self.assertEqual(bot.file, original)
                     self.assertEqual(len(list(p.sessions.glob("*.jsonl"))), 1)
 
