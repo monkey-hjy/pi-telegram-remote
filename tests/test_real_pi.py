@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-import shutil
+import shlex
 import tempfile
 import threading
 import unittest
@@ -15,7 +15,7 @@ from unittest.mock import patch
 from pi_remote.bridge import Bridge
 from pi_remote.sessions import inspect
 from pi_remote.state import State
-from tests.support import FakeTelegram, click, config, message, until
+from tests.support import FakeTelegram, click, config, message, requires_cli, until
 
 
 class FixtureModel(BaseHTTPRequestHandler):
@@ -38,12 +38,8 @@ class FixtureModel(BaseHTTPRequestHandler):
                     {"path": "sample.txt", "content": "value=new\n"},
                 )
             elif "执行命令整理日志" in prompt:
-                tool = (
-                    "bash",
-                    {
-                        "command": f'mv "{self.server.source}" "{self.server.destination}" && echo moved_ok'
-                    },
-                )
+                cmd = shlex.join(["mv", str(self.server.source), str(self.server.destination)])
+                tool = ("bash", {"command": f"{cmd} && echo moved_ok"})
         if tool:
             delta = {
                 "role": "assistant",
@@ -91,7 +87,7 @@ class FixtureModel(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-@unittest.skipUnless(shutil.which("pi"), "安装有 RPC 支持的 Pi 时运行真实协议测试")
+@requires_cli("pi")
 class RealPi(unittest.IsolatedAsyncioTestCase):
     async def test_native_tools_direct_execution_and_resume_same_session(self):
         with tempfile.TemporaryDirectory() as tmp:

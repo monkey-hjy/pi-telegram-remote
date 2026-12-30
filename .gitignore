@@ -237,3 +237,16 @@ config.toml
 *.sqlite-*
 *.sqlite3-*
 *.jsonl
+/.ccg/
+/artifacts/
+config.*.toml
+!config.example.toml
+*.toml.bak
+*.pem
+*.key
+*.p12
+*.session
+*.pb
+*.agy
+*.patch
+*.diff

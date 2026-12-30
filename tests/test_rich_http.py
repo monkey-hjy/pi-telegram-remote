@@ -4,6 +4,8 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.request import ProxyHandler, build_opener
 
 from pi_remote.telegram import Telegram
 
@@ -59,7 +61,10 @@ class Wire(unittest.IsolatedAsyncioTestCase):
         try:
             bot = Telegram("123:fixture", 777)
             bot.url = f"http://127.0.0.1:{server.server_port}/bot123:fixture/"
-            probe = await bot.richcheck()
+            # Force the loopback request to stay local even when a shell exports HTTP_PROXY.
+            direct = build_opener(ProxyHandler({}))
+            with patch("urllib.request.urlopen", direct.open):
+                probe = await bot.richcheck()
             self.assertTrue(probe.passed, probe.note)
             self.assertEqual(
                 [m for m, _, _ in server.requests],

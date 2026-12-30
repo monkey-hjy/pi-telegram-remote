@@ -1,8 +1,7 @@
 """覆盖 Agy (Antigravity CLI) ACP 协议适配、三引擎配置、切换、会话恢复与真实 CLI 自检。"""
 
 import json
-import shutil
-import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,7 +18,16 @@ from pi_remote.codex import Codex
 from pi_remote.config import Config, Project, Refused, load
 from pi_remote.state import State
 from pi_remote.text import quota_summary
-from tests.support import FakePi, FakeTelegram, click, message, until
+from tests.support import (
+    FakePi,
+    FakeTelegram,
+    click,
+    isolated_home,
+    message,
+    mock_cli,
+    requires_cli,
+    until,
+)
 
 MOCK_ACP_SERVER = r'''
 import json, sys
@@ -135,7 +143,7 @@ for raw in sys.stdin:
             })
             continue
         pending_prompt_id = rid
-        # 先发一次反向权限请求，验证客户端会自动选择 allow_always
+        # 先发一次反向权限请求，确保客户端应答后可继续处理事件
         emit({
             "jsonrpc": "2.0",
             "id": 7001,
@@ -149,6 +157,7 @@ for raw in sys.stdin:
             },
         })
     elif rid == 7001:
+        assert msg["result"]["outcome"] == {"outcome": "cancelled"}
         emit({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -288,10 +297,7 @@ class AgyProtocolAndTripleBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.mock_script = self.base / "mock_acp.py"
         self.mock_script.write_text(MOCK_ACP_SERVER)
         self.wrapper = self.base / "agy-bin"
-        self.wrapper.write_text(
-            f"#!/bin/sh\nexec {sys.executable} {self.mock_script} {self.root}\n"
-        )
-        self.wrapper.chmod(0o755)
+        mock_cli(self.wrapper, self.mock_script, self.root)
         self.p = Project("demo", self.root, self.base / "pi_sessions")
         self.cfg = Config(
             123,
@@ -329,7 +335,7 @@ class AgyProtocolAndTripleBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.tap(card, "high")
         self.assertEqual(self.b.info["thinkingLevel"], "high")
 
-        # 3. 执行一轮任务（含权限自动授权、思考摘要、工具节点、usage_update，以及运行卡和报告中的 5h/周余额规则）
+        # 3. 执行一轮任务（含权限应答、思考摘要、工具节点、usage_update，以及运行卡和报告中的 5h/周余额规则）
         await self.b.update(message("请执行测试"))
         running_visible = self.tg.visible(self.b.run.card)
         self.assertIn("5h 未上报 · 周 未上报", running_visible)
@@ -521,7 +527,13 @@ import json, subprocess, sys, time
 CWD = sys.argv[1]
 ARGS = sys.argv[2:]
 
+if "--help" in ARGS:
+    print("--app-data-dir")
+    sys.exit(0)
+
 if "--settings" in ARGS:
+    # Report PTY startup before spawning the separate statusLine command.
+    print("ready", flush=True)
     idx = ARGS.index("--settings")
     cfg = json.loads(ARGS[idx + 1])
     cmd = cfg["statusLine"]["command"]
@@ -556,8 +568,6 @@ if "--settings" in ARGS:
         input=json.dumps(payload).encode("utf-8"),
         check=True,
     )
-    sys.stdout.write("ready\n")
-    sys.stdout.flush()
     time.sleep(5)
     sys.exit(0)
 ''' + "\n" + MOCK_ACP_SERVER
@@ -569,10 +579,7 @@ if "--settings" in ARGS:
             script = base / "mock_agy_full.py"
             script.write_text(mock_cli_script)
             wrapper = base / "agy-full"
-            wrapper.write_text(
-                f'#!/bin/sh\nexec {sys.executable} {script} {root} "$@"\n'
-            )
-            wrapper.chmod(0o755)
+            mock_cli(wrapper, script, root)
             p = Project("demo", root, base / "pi_sessions")
             cfg = Config(
                 123,
@@ -661,6 +668,8 @@ for raw in sys.stdin:
     params = msg.get("params") or {}
     if method == "initialize":
         emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/list":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessions": []}})
     elif method == "session/new":
         emit({
             "jsonrpc": "2.0",
@@ -745,8 +754,7 @@ for raw in sys.stdin:
             script = base / "live_acp.py"
             script.write_text(live_acp_script)
             wrapper = base / "agy-live"
-            wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n")
-            wrapper.chmod(0o755)
+            mock_cli(wrapper, script)
             p = Project("demo", root, base / "pi_sessions")
             cfg = Config(
                 123,
@@ -799,7 +807,7 @@ for raw in sys.stdin:
 
 
 class RealAgyCliSmokeTests(unittest.IsolatedAsyncioTestCase):
-    @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
+    @requires_cli("agy")
     def test_doctor_supports_agy_only_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -822,17 +830,20 @@ path = "{root}"
 """
             )
             cfg = load(cfg_file)
-            cli.doctor(cfg)
+            with isolated_home(base):
+                cli.doctor(cfg)
 
-    @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
+    @requires_cli("agy")
     async def test_real_agy_acp_initialize_handshake(self):
         import asyncio
 
+        home = self.enterContext(tempfile.TemporaryDirectory())
         proc = await asyncio.create_subprocess_exec(
             "agy",
             "acp",
             "--stdio",
-            "--dangerously-skip-permissions",
+            cwd=home,
+            env={"HOME": home, "PATH": os.environ["PATH"]},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -861,15 +872,20 @@ path = "{root}"
             self.assertIn("agentCapabilities", resp["result"])
         finally:
             proc.stdin.close()
-            proc.terminate()
-            await proc.wait()
+            if proc.returncode is None:
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 4)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
 
-    @unittest.skipUnless(shutil.which("agy"), "Agy CLI 未安装")
+    @requires_cli("agy", quota=True)
     def test_real_agy_cli_quota_probe(self):
         res = probe_agy_cli_quota("agy", total_timeout=12.0)
         if not res.get("ok") and res.get("reason") == "auth":
             self.skipTest("Agy CLI 未登录")
-        self.assertTrue(res.get("ok"), f"Agy 额度探测失败: {res}")
+        self.assertTrue(res.get("ok"), "Agy 额度探测失败")
         formatted = format_agy_quota_buckets(
             res["quota"],
             plan_tier=res.get("plan_tier", ""),

@@ -17,6 +17,9 @@ class BackendCapabilities:
     supports_quota_display: bool = False
     supports_compact: bool = True
     completed_label: str = "✓ 任务完成"
+    supports_compact_instructions: bool = False
+    supports_handoff: bool = True
+    supports_recent_answer: bool = True
 
 
 PI_CAPABILITIES = BackendCapabilities(
@@ -24,6 +27,7 @@ PI_CAPABILITIES = BackendCapabilities(
     label="Pi",
     supports_auto_compaction_toggle=True,
     supports_compact_cancel=True,
+    supports_compact_instructions=True,
     supports_session_name=True,
     supports_steer=True,
     supports_account_quota=False,
@@ -68,6 +72,8 @@ CLAUDE_CAPABILITIES = BackendCapabilities(
     supports_quota_display=False,
     supports_compact=False,
     completed_label="✓ 本轮回复结束",
+    supports_handoff=False,
+    supports_recent_answer=False,
 )
 
 BACKEND_LABELS = {"pi": "Pi", "codex": "Codex", "agy": "Agy", "claude": "Claude"}

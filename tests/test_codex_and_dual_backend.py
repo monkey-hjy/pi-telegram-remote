@@ -1,10 +1,7 @@
 """覆盖 Codex app-server 协议适配、双引擎配置、会话索引、切换与真实 CLI 握手验证。"""
 
-import asyncio
 import json
-import shutil
 import sqlite3
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +14,17 @@ from pi_remote.config import Config, Project, Refused, load
 from pi_remote.sessions import Catalog, inspect_codex
 from pi_remote.state import State
 from pi_remote.text import PublicSummaryFilter
-from tests.support import FakePi, FakeTelegram, click, message, save, until
+from tests.support import (
+    FakePi,
+    FakeTelegram,
+    click,
+    isolated_home,
+    message,
+    mock_cli,
+    requires_cli,
+    save,
+    until,
+)
 
 MOCK_CODEX_SERVER = r'''
 import json, sys
@@ -122,6 +129,7 @@ for raw in sys.stdin:
         emit({"id": 9001, "method": "item/commandExecution/requestApproval", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "itemId": "cmd-0"}})
     elif rid == 9001:
         # 收到客户端的 decline 应答后继续执行后续事件流
+        assert msg["result"]["decision"] == "decline"
         emit({"method": "item/started", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "startedAtMs": 1000, "item": {"type": "reasoning", "id": "r1", "summary": [], "content": []}}})
         emit({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "itemId": "r1", "summaryIndex": 0, "delta": "先检查当前文件。\n"}})
         emit({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": "turn-1", "completedAtMs": 1200, "item": {"type": "reasoning", "id": "r1", "summary": ["先检查当前文件。"], "content": ["PRIVATE_THOUGHT"]}}})
@@ -311,10 +319,7 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.mock_script = self.base / "mock_codex.py"
         self.mock_script.write_text(MOCK_CODEX_SERVER)
         self.wrapper = self.base / "codex-bin"
-        self.wrapper.write_text(
-            f"#!/bin/sh\nexec {sys.executable} {self.mock_script} {self.rollout} {self.root}\n"
-        )
-        self.wrapper.chmod(0o755)
+        mock_cli(self.wrapper, self.mock_script, self.rollout, self.root)
         self.p = Project("demo", self.root, self.base / "pi_sessions")
         self.cfg = Config(
             123,
@@ -341,9 +346,11 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
             "mock-codex/0.165.0", "codex-backend/0.164.0 (codex-backend; )"
         ))
         backend = Codex()
-        with self.st.lease(self.root) as lease:
-            with self.assertRaisesRegex(Refused, "保留原生客户端标识"):
-                await backend.start(self.cfg, self.p, "ignored", None, lease)
+        with (
+            self.st.lease(self.root) as lease,
+            self.assertRaisesRegex(Refused, "保留原生客户端标识"),
+        ):
+            await backend.start(self.cfg, self.p, "ignored", None, lease)
         self.assertEqual(backend.thread_id, "")
         self.assertIsNotNone(backend.proc.returncode)
 
@@ -477,7 +484,7 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RealCodexAppServerHandshakeTests(unittest.IsolatedAsyncioTestCase):
-    @unittest.skipUnless(shutil.which("codex"), "Codex CLI 未安装")
+    @requires_cli("codex")
     async def test_real_codex_app_server_initialize_and_thread_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -500,7 +507,7 @@ class RealCodexAppServerHandshakeTests(unittest.IsolatedAsyncioTestCase):
             st = State(cfg.state)
             self.addCleanup(st.db.close)
             backend = Codex()
-            with st.lease(root) as lease:
+            with isolated_home(base), st.lease(root) as lease:
                 info = await backend.start(cfg, p, "ignored", None, lease)
                 try:
                     self.assertEqual(info["backend"], "codex")
@@ -517,7 +524,7 @@ class RealCodexAppServerHandshakeTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await backend.close()
 
-    @unittest.skipUnless(shutil.which("codex"), "Codex CLI 未安装")
+    @requires_cli("codex")
     def test_doctor_supports_codex_only_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -540,4 +547,5 @@ path = "{root}"
 """
             )
             cfg = load(cfg_file)
-            cli.doctor(cfg)
+            with isolated_home(base):
+                cli.doctor(cfg)

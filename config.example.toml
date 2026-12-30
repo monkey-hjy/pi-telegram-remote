@@ -1,50 +1,49 @@
-# Telegram Bot 配置（建议执行 chmod 600 config.toml，且 config.toml 已在 .gitignore 中忽略）
-# Bot Token：从 @BotFather 获取。留空时会回退读取 TELEGRAM_BOT_TOKEN 环境变量。
+# 复制到 config.toml 后设置文件权限为 0600，再填写本机配置。不要提交真实配置。
+# Bot Token 从 @BotFather 获取。留空时读取 TELEGRAM_BOT_TOKEN 环境变量。
 bot_token = ""
-# 白名单用户 ID：允许私聊控制 Bot 的 Telegram 数字用户 ID（可填一个或多个，不是 Bot 的 ID）。
-# 也兼容旧版单人写法 owner_id = 123456789，以及 [telegram] 分组写法。
-allowed_user_ids = [123456789]
+# 在数组中填入你本人的 Telegram 数字用户 ID（不加引号），请勿填写 Bot ID。
+# 空白名单会拒绝启动。多名用户共用项目、队列和会话，彼此没有隔离。
+allowed_user_ids = []
 
-# 默认启动引擎："pi"、"codex" 或 "agy"
+# 先选择一个已安装、已完成配置的 CLI：pi、codex、agy 或 claude。
 backend = "pi"
-# 如需同时在手机上切换 Pi、Codex 与 Agy，取消下面注释并配置对应 CLI 与目录：
-# backends = ["pi", "codex", "agy"]
+# 多引擎切换时取消注释。显式列出后，默认和各项目指定的后端都须在列表中。
+# backends = ["pi", "codex", "agy", "claude"]
 
-pi_bin = "pi"
 state_dir = "~/.local/state/pi-telegram-remote"
-# 可选：和 SSH 上的 Pi 使用相同的 agent_dir，勿填项目路径。
-agent_dir = "~/.pi/agent"
-# 发送临时富消息草稿；关闭不影响最终结果或状态卡。
+# 开启后会向 Telegram 发送临时答复预览。关闭不影响最终答复或状态卡。
 live_preview = false
-# 任务过程及完成报告默认使用原生 Rich Messages；不需启用 Widget。
 
-# 可选：按 Takopi 风格透传额外参数给 Pi CLI（例如限制工具、启用 --approve 等）。
-# 不配置时默认开放当前 Pi 环境的全部原生工具、扩展、MCP 与 Skills。
+# 下方各 CLI 配置均可选。单独设置 bin 或 home 不会启用对应后端。
+# bin 可以是 PATH 中的命令名或绝对路径。extra_args 会原样传入，请勿放密钥。
 # [pi]
-# extra_args = []
+# bin = "pi"
+# agent_dir = "~/.pi/agent"       # 与电脑端 Pi 的 agent_dir 保持一致
+# extra_args = []                 # 默认沿用原生工具和扩展，可执行当前账号允许的操作
 
-# 可选：Codex CLI 配置（启用 [codex] 或配置 backends = ["pi", "codex"] 后可用）
 # [codex]
-# 若本机已有 Codex 桌面端管理的自动更新包，可将 bin 设成它的绝对路径，
-# 例如 /home/user/.codex/packages/app-server-daemon/current/bin/codex。
-# 保留 current 链接，确保新会话跟随更新。已连接的会话继续使用原版本。
 # bin = "codex"
 # home = "~/.codex"
-# approval_policy = "never"        # 可选：untrusted | on-failure | on-request | never
-# sandbox = "danger-full-access"   # 可选：read-only | workspace-write | danger-full-access
+# approval_policy = "on-request"  # untrusted | on-failure | on-request | never
+# sandbox = "workspace-write"    # read-only | workspace-write | danger-full-access
 # extra_args = []
 
-# 可选：Antigravity CLI (agy) 配置（启用 [agy] 或配置 backends = [..., "agy"] 后可用）
 # [agy]
 # bin = "agy"
 # home = "~/.gemini/antigravity-cli"
-# skip_permissions = true
-# extra_args = []
+# 自定义目录可能仅适用于 ACP。桌面端不支持切换目录时，将拒绝桌面接手并跳过额度探测。
+# skip_permissions = false        # true 会跳过权限确认
+# extra_args = []                 # 请通过 home 选择数据目录
+
+# [claude]
+# bin = "claude"
+# permission_mode = "default"     # default | acceptEdits | plan | dontAsk | bypassPermissions
+# bypassPermissions 会跳过权限确认。Claude 暂不支持桌面交接。
 
 [[projects]]
 name = "demo"
+# 改为当前账号可访问的项目绝对路径。首次试跑可填仓库内 examples/mac-smoke 的绝对路径。
+# 项目是 CLI 工作目录，不提供文件系统隔离。请使用专用非 root 账号和可丢弃项目。
 path = "/srv/workspaces/demo"
-# 可选：为单个项目指定默认引擎（"pi" 或 "codex"）
-# backend = "codex"
-# 如果桌面 Pi 显式设置了 --session-dir，在此填写该项目实际的会话目录。
-# session_dir = "/home/pi-user/.local/share/pi-demo-sessions"
+# backend = "codex"              # 未配置 backends 时，显式指定项目后端也会启用它
+# session_dir = "~/.local/share/pi-demo-sessions"  # 仅 Pi 桌面端使用自定义会话目录时需要

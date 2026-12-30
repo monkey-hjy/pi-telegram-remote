@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 try:
@@ -296,11 +297,36 @@ def format_agy_quota_buckets(
     }
 
 
+def _agy_env():
+    return {k: v for k, v in os.environ.items() if k not in ("TELEGRAM_BOT_TOKEN", "PI_REMOTE_CONFIG")}
+
+
+def agy_data_args(cfg, *, desktop=False) -> list[str]:
+    """ACP resolves --app-data-dir relative to ~/.gemini, even for absolute arguments."""
+    base = (Path.home() / ".gemini").resolve()
+    if cfg.agy_home.resolve() == (base / "antigravity-cli").resolve():
+        return []
+    if desktop:
+        # Some versions accept this flag only in ACP. Do not silently query a
+        # different profile in the interactive CLI or its statusLine probe.
+        try:
+            result = subprocess.run(
+                [cfg.agy, "--help"], env=_agy_env(), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=5, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise Refused("无法确认 Agy 桌面 CLI 支持自定义数据目录。") from None
+        if b"--app-data-dir" not in result.stdout + result.stderr:
+            raise Refused("当前 Agy 桌面 CLI 不支持自定义数据目录，已跳过桌面或额度操作。")
+    return ["--app-data-dir", os.path.relpath(cfg.agy_home, base)]
+
+
 def probe_agy_cli_quota(
     agy_bin: str,
     *,
     cwd: Path | str | None = None,
     env: dict | None = None,
+    data_args: tuple[str, ...] = (),
     total_timeout: float = 12.0,
     startup_timeout: float = 2.5,
     cancel_event: threading.Event | None = None,
@@ -311,6 +337,7 @@ def probe_agy_cli_quota(
 
     run_env = dict(os.environ if env is None else env)
     run_env.pop("TELEGRAM_BOT_TOKEN", None)
+    run_env.pop("PI_REMOTE_CONFIG", None)
     if not run_env.get("TERM") or run_env.get("TERM") == "dumb":
         run_env["TERM"] = "xterm-256color"
 
@@ -327,7 +354,7 @@ def probe_agy_cli_quota(
             )
         os.chmod(script, 0o700)
         settings = json.dumps(
-            {"statusLine": {"type": "command", "command": script, "enabled": True}},
+            {"statusLine": {"type": "command", "command": shlex.quote(script), "enabled": True}},
             ensure_ascii=False,
         )
 
@@ -343,7 +370,7 @@ def probe_agy_cli_quota(
         proc = None
         try:
             proc = subprocess.Popen(
-                [agy_bin, "--settings", settings],
+                [agy_bin, *data_args, "--settings", settings],
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -355,7 +382,7 @@ def probe_agy_cli_quota(
         except OSError as exc:
             os.close(slave)
             os.close(master)
-            return {"ok": False, "reason": "error", "error": f"无法启动 Agy 读取额度：{exc}"}
+            return {"ok": False, "reason": "error", "error": f"无法启动 Agy 读取额度（{type(exc).__name__}）。"}
 
         os.close(slave)
         t0 = time.monotonic()
@@ -480,6 +507,25 @@ def _extract_chunk_text(content) -> str:
     return ""
 
 
+def _usage_tokens(usage) -> dict[str, int] | None:
+    """Ignore malformed optional counters without losing the prompt's terminal event."""
+    if not isinstance(usage, dict):
+        return None
+    values = {}
+    for field, key in (
+        ("inputTokens", "input"), ("outputTokens", "output"),
+        ("cachedReadTokens", "cacheRead"), ("cachedWriteTokens", "cacheWrite"),
+        ("totalTokens", "totalTokens"),
+    ):
+        value = usage.get(field)
+        if type(value) is int and 0 <= value < 2**63:
+            values[key] = value
+    if not values:
+        return None
+    values.setdefault("totalTokens", sum(values.values()))
+    return {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, **values}
+
+
 class Agy:
     """管理 `agy acp --stdio` 子进程并将 ACP 协议适配为桥接标准事件。"""
 
@@ -504,7 +550,7 @@ class Agy:
         self.context_window: int | None = None
         self.message_count = 0
 
-        self._skip_permissions = True
+        self._skip_permissions = False
         self._models: list[dict] = []
         self._config_options: list[dict] = []
         self._thinking_config_id: str = ""
@@ -514,10 +560,10 @@ class Agy:
         self._loading_history = False
         self._turn_text: list[str] = []
         self._turn_thought_started = False
-        self._turn_aborted = False
         self._tool_meta: dict[str, dict] = {}
         self._tool_started_ms: dict[str, float] = {}
-        self._history_messages: list[dict] = []
+        # The bridge only reads the last public answer. ACP owns full history.
+        self._history_messages: deque[dict] = deque(maxlen=2)
         self._last_stats: dict = {}
         self._session_tokens: dict[str, int] = {
             "input": 0,
@@ -535,6 +581,7 @@ class Agy:
         self._plan_tier: str = ""
         self._acp_quota_seen = False
         self._agy_bin: str = ""
+        self._quota_data_args: tuple[str, ...] | None = None
         self._agy_env: dict[str, str] | None = None
         self._quota_error: str = ""
         self._quota_cooldown_until: float = 0.0
@@ -543,20 +590,17 @@ class Agy:
         self._quota_cancel = threading.Event()
 
     async def start(self, config, project, sid, file, lease):
-        env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
+        env = _agy_env()
         argv = [config.agy, "acp", "--stdio"]
         if config.agy_skip_permissions:
             argv.append("--dangerously-skip-permissions")
-        if (
-            config.agy_home
-            and config.agy_home.parent.name == ".gemini"
-            and config.agy_home.name != "antigravity-cli"
-        ):
-            argv.extend(["--app-data-dir", config.agy_home.name])
+        argv.extend(agy_data_args(config))
         argv.extend(config.agy_extra_args)
 
         self.project_root = project.root
         self._agy_bin = config.agy
+        self._config = config
+        self._quota_data_args = None
         self._agy_env = env
         self._quota_cancel.clear()
         self._skip_permissions = config.agy_skip_permissions
@@ -588,7 +632,9 @@ class Agy:
                 res = await self._resume_or_load(sid, base_params)
             else:
                 res = await self.rpc("session/new", base_params, timeout=20)
-            self._ingest_session_response(res, fallback_sid=sid)
+            self._ingest_session_response(res, fallback_sid=sid if file is not None else "")
+            if file is not None and self.session_id != sid:
+                raise Refused("Agy 返回了不同的会话，已停止接手。")
             if not self._acp_quota_seen and self._agy_bin:
                 self._schedule_quota_refresh(emit_event=True)
             return await self.get_state()
@@ -611,7 +657,8 @@ class Agy:
         if not isinstance(res, dict):
             raise Refused("Agy 返回了无效的会话响应。")
         sid = res.get("sessionId") or fallback_sid
-        if not isinstance(sid, str) or not sid:
+        if (not isinstance(sid, str) or not sid or Path(sid).name != sid
+                or sid in (".", "..") or "\x00" in sid):
             raise Refused("Agy 未返回有效的 sessionId。")
         self.session_id = sid
         if isinstance(res.get("title"), str) and res["title"]:
@@ -631,6 +678,8 @@ class Agy:
 
     def _ingest_config_options(self, opts: list):
         self._config_options = [o for o in opts if isinstance(o, dict)]
+        self._model_config_id = self._thinking_config_id = ""
+        self.thinking_level = "default"
         for opt in self._config_options:
             cid = str(opt.get("configId") or opt.get("id") or "")
             cat = str(opt.get("category") or "").lower()
@@ -639,7 +688,7 @@ class Agy:
                 self._model_config_id = cid
                 if isinstance(cur, str) and cur:
                     self.model = cur
-                if not self._models and isinstance(opt.get("options"), list):
+                if isinstance(opt.get("options"), list):
                     self._models = [
                         {
                             "modelId": str(o.get("value") or ""),
@@ -687,18 +736,14 @@ class Agy:
             options = params.get("options") if isinstance(params.get("options"), list) else []
             chosen = ""
             if self._skip_permissions and options:
-                for preferred in ("allow_always", "allow_once", "allow"):
+                for preferred in ("allow_once", "allow", "allow_always"):
                     for opt in options:
-                        if isinstance(opt, dict) and (
-                            opt.get("kind") == preferred
-                            or preferred in str(opt.get("optionId") or "").lower()
-                        ):
-                            chosen = str(opt.get("optionId") or "")
+                        if (isinstance(opt, dict) and opt.get("kind") == preferred
+                                and isinstance(opt.get("optionId"), str) and opt["optionId"]):
+                            chosen = opt["optionId"]
                             break
                     if chosen:
                         break
-                if not chosen and isinstance(options[0], dict):
-                    chosen = str(options[0].get("optionId") or "")
             if chosen:
                 result = {"outcome": {"outcome": "selected", "optionId": chosen}}
             else:
@@ -760,8 +805,8 @@ class Agy:
                 params = msg.get("params") or {}
                 if isinstance(method, str) and isinstance(params, dict):
                     self._handle_notification(method, params)
-        except (OSError, AttributeError):
-            pass
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+            log.warning("Agy 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
             if self.proc and self.proc.returncode is None and self.proc.stdin and not self.proc.stdin.is_closing():
@@ -778,7 +823,7 @@ class Agy:
             return
         upd = params.get("update") if isinstance(params.get("update"), dict) else params
         kind = upd.get("sessionUpdate") or upd.get("type")
-        if self._loading_history:
+        if self._loading_history and kind != "config_option_update":
             # 恢复历史重放时仅更新最新文本和配置，不推实时运行事件
             if kind == "agent_message_chunk":
                 txt = _extract_chunk_text(upd.get("content"))
@@ -874,7 +919,7 @@ class Agy:
             used = upd.get("used")
             size = upd.get("size")
             payload = {}
-            if type(used) is int and type(size) is int and size > 0:
+            if type(used) is int and type(size) is int and 0 <= used < 2**63 and 0 < size < 2**63:
                 self.context_window = size
                 ctx_usage = {
                     "tokens": used,
@@ -883,23 +928,8 @@ class Agy:
                 }
                 self._last_stats["contextUsage"] = ctx_usage
                 payload["contextUsage"] = ctx_usage
-            tok = upd.get("usage") if isinstance(upd.get("usage"), dict) else {}
-            if tok:
-                step_tok = {
-                    "input": int(tok.get("inputTokens") or 0),
-                    "output": int(tok.get("outputTokens") or 0),
-                    "cacheRead": int(tok.get("cachedReadTokens") or 0),
-                    "cacheWrite": int(tok.get("cachedWriteTokens") or 0),
-                    "totalTokens": int(
-                        tok.get("totalTokens")
-                        or (
-                            int(tok.get("inputTokens") or 0)
-                            + int(tok.get("outputTokens") or 0)
-                            + int(tok.get("cachedReadTokens") or 0)
-                            + int(tok.get("cachedWriteTokens") or 0)
-                        )
-                    ),
-                }
+            step_tok = _usage_tokens(upd.get("usage"))
+            if step_tok:
                 self._turn_usage_reported = step_tok
                 cum_tok = {
                     "input": self._session_tokens["input"] + step_tok["input"],
@@ -910,7 +940,7 @@ class Agy:
                 }
                 payload["total"] = cum_tok
                 self._last_stats["tokens"] = {**cum_tok, "total": cum_tok["totalTokens"]}
-            elif self._turn_active and type(used) is int and used > 0:
+            elif self._turn_active and type(used) is int and 0 < used < 2**63:
                 # 真实 agy acp 在轮次进行中每完成一步模型调用都会上报当前步的 used，
                 # 累加每步 used 即可实时反映本任务已消耗 tokens，避免运行卡一直显示“未上报”。
                 self._turn_live_total += used
@@ -1019,11 +1049,18 @@ class Agy:
         self._schedule_quota_refresh(emit_event=True)
 
     async def _probe_cli_quota(self) -> dict:
+        if self._quota_data_args is None:
+            try:
+                args = await asyncio.to_thread(agy_data_args, self._config, desktop=True)
+            except Refused as exc:
+                return {"ok": False, "reason": "unsupported", "error": str(exc)}
+            self._quota_data_args = tuple(args)
         return await asyncio.to_thread(
             probe_agy_cli_quota,
             self._agy_bin,
             cwd=self.project_root,
             env=self._agy_env,
+            data_args=self._quota_data_args,
             cancel_event=self._quota_cancel,
         )
 
@@ -1035,7 +1072,7 @@ class Agy:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - 防御性兜底
-            log.debug("Agy CLI 额度探测异常: %s", exc)
+            log.debug("Agy CLI 额度探测异常: %s", type(exc).__name__)
             return
         self._last_quota_probe_ts = time.monotonic()
         if not isinstance(res, dict):
@@ -1058,7 +1095,7 @@ class Agy:
                     self._enqueue({"type": "quota_updated"}, drop_if_full=True)
             return
         reason = str(res.get("reason") or "")
-        if reason == "no_activity" and self._raw_quota is None:
+        if reason in ("no_activity", "unsupported", "error") and self._raw_quota is None:
             self._quota_cooldown_until = time.monotonic() + 60.0
         err = str(res.get("error") or "").strip()
         if err:
@@ -1080,14 +1117,11 @@ class Agy:
         if refresh and not self.dead and not self._acp_quota_seen and self._agy_bin:
             now = time.monotonic()
             if self._quota_task and not self._quota_task.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._quota_task
+                await asyncio.shield(self._quota_task)
             elif now >= self._quota_cooldown_until and (
                 self._raw_quota is None or now - self._last_quota_probe_ts >= 2.0
             ):
-                task = self._schedule_quota_refresh(emit_event=False)
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await asyncio.shield(self._schedule_quota_refresh(emit_event=True))
 
         current = self._build_current_quota()
         if current is not None:
@@ -1128,38 +1162,48 @@ class Agy:
     async def set_model(self, provider, model_id):
         del provider
         if self._model_config_id:
-            res = await self.rpc(
-                "session/set_config_option",
-                {
-                    "sessionId": self.session_id,
-                    "configId": self._model_config_id,
-                    "value": model_id,
-                },
-            )
-            if isinstance(res, dict) and isinstance(res.get("configOptions"), list):
-                self._ingest_config_options(res["configOptions"])
+            return await self._set_config_option(self._model_config_id, model_id, "模型")
+        previous = self._config_options
+        res = await self.rpc(
+            "session/set_model",
+            {"sessionId": self.session_id, "modelId": model_id},
+        )
+        models = res.get("models") if isinstance(res, dict) else None
+        current = models.get("currentModelId") if isinstance(models, dict) else None
+        if isinstance(current, str) and current:
+            self.model = current
         else:
-            await self.rpc(
-                "session/set_model",
-                {"sessionId": self.session_id, "modelId": model_id},
-            )
-        self.model = model_id
+            current = self._read_config_value(previous, res, self._model_config_id)
+        if current != model_id:
+            raise Refused("Agy 未确认模型切换，请核实会话设置。")
         return await self.get_state()
 
     async def set_thinking_level(self, level):
         if not self._thinking_config_id:
             raise Refused("当前 Agy 会话未提供可调推理档位。")
-        res = await self.rpc(
-            "session/set_config_option",
-            {
-                "sessionId": self.session_id,
-                "configId": self._thinking_config_id,
-                "value": level,
-            },
-        )
+        return await self._set_config_option(self._thinking_config_id, level, "推理档位")
+
+    def _read_config_value(self, previous, res, config_id):
+        # A fresh response or a config_option_update notification can confirm a
+        # change. Reading our pre-request cache would only echo stale settings.
         if isinstance(res, dict) and isinstance(res.get("configOptions"), list):
             self._ingest_config_options(res["configOptions"])
-        self.thinking_level = level
+        if self._config_options is not previous:
+            for opt in self._config_options:
+                if (opt.get("configId") or opt.get("id")) == (config_id or self._model_config_id):
+                    return opt.get("currentValue")
+        return None
+
+    async def _set_config_option(self, config_id, value, label):
+        previous = self._config_options
+        res = await self.rpc(
+            "session/set_config_option",
+            {"sessionId": self.session_id, "configId": config_id, "value": value},
+        )
+        actual = self._read_config_value(previous, res, config_id)
+        if actual != value:
+            detail = f"实际为 {brief(actual, 80)}" if isinstance(actual, str) and actual else "未返回实际值"
+            raise Refused(f"Agy 未确认{label}切换，{detail}。请核实会话设置。")
         return await self.get_state()
 
     async def set_auto_compaction(self, enabled: bool):
@@ -1170,9 +1214,10 @@ class Agy:
         self.session_name = name
 
     async def start_turn(self, text: str):
+        if self._turn_active:
+            raise Refused("Agy 仍在处理上一条消息。")
         self._turn_text = []
         self._turn_thought_started = False
-        self._turn_aborted = False
         self._turn_active = True
         self._turn_live_total = 0
         self._turn_usage_reported = None
@@ -1187,31 +1232,8 @@ class Agy:
         return {"handled": False}
 
     def _commit_turn_usage(self, usage: dict | None) -> None:
-        if isinstance(usage, dict) and any(
-            k in usage
-            for k in (
-                "inputTokens",
-                "outputTokens",
-                "cachedReadTokens",
-                "cachedWriteTokens",
-                "totalTokens",
-            )
-        ):
-            turn_in = int(usage.get("inputTokens") or 0)
-            turn_out = int(usage.get("outputTokens") or 0)
-            turn_cr = int(usage.get("cachedReadTokens") or 0)
-            turn_cw = int(usage.get("cachedWriteTokens") or 0)
-            turn_tot = int(
-                usage.get("totalTokens")
-                or (turn_in + turn_out + turn_cr + turn_cw)
-            )
-            self._session_tokens["input"] += turn_in
-            self._session_tokens["output"] += turn_out
-            self._session_tokens["cacheRead"] += turn_cr
-            self._session_tokens["cacheWrite"] += turn_cw
-            self._session_tokens["total"] += turn_tot
-        elif self._turn_usage_reported is not None:
-            rep = self._turn_usage_reported
+        rep = _usage_tokens(usage) or self._turn_usage_reported
+        if rep is not None:
             self._session_tokens["input"] += rep["input"]
             self._session_tokens["output"] += rep["output"]
             self._session_tokens["cacheRead"] += rep["cacheRead"]
@@ -1234,7 +1256,7 @@ class Agy:
 
     async def _run_prompt(self, text: str):
         err_msg = ""
-        stop_reason = "end_turn"
+        stop_reason = None
         result_usage = None
         try:
             res = await self.rpc(
@@ -1246,16 +1268,20 @@ class Agy:
                 timeout=3600,
             )
             if isinstance(res, dict):
-                stop_reason = str(res.get("stopReason") or "end_turn")
+                stop_reason = res.get("stopReason")
                 if isinstance(res.get("usage"), dict):
                     result_usage = res["usage"]
+            if stop_reason not in ("end_turn", "cancelled"):
+                err_msg = "Agy 未确认任务成功完成，请核实会话状态。"
         except asyncio.CancelledError:
             self._turn_active = False
             self._turn_live_total = 0
             self._turn_usage_reported = None
             return
-        except (Refused, OSError) as exc:
-            err_msg = str(exc)
+        except Refused as exc:
+            err_msg = brief(str(exc), 200) or "Agy 执行失败。"
+        except OSError:
+            err_msg = "Agy 通信失败，请核实会话状态。"
         finally:
             self._prompt_task = None
 
@@ -1265,15 +1291,19 @@ class Agy:
         self._turn_usage_reported = None
 
         final_text = "".join(self._turn_text).strip()
-        if final_text:
-            self.message_count += 1
+        self._turn_text.clear()
+        if final_text or err_msg:
             msg_obj = {
                 "role": "assistant",
                 "provider": "",
                 "model": self.model,
-                "content": [{"type": "text", "text": final_text}],
+                "content": [{"type": "text", "text": final_text}] if final_text else [],
             }
-            self._history_messages.append(msg_obj)
+            if err_msg:
+                msg_obj.update(stopReason="error", errorMessage=err_msg)
+            if final_text:
+                self.message_count += 1
+                self._history_messages.append(msg_obj)
             self._enqueue(
                 {
                     "type": "message_end",
@@ -1281,43 +1311,33 @@ class Agy:
                     "_received": time.monotonic(),
                 }
             )
-        elif err_msg:
-            self._enqueue(
-                {
-                    "type": "message_end",
-                    "message": {
-                        "role": "assistant",
-                        "stopReason": "error",
-                        "errorMessage": brief(err_msg, 200),
-                        "content": [],
-                    },
-                    "_received": time.monotonic(),
-                }
-            )
-        aborted = self._turn_aborted or stop_reason == "cancelled"
         self._summary_filter.reset()
         self._enqueue(
             {
                 "type": "agent_settled",
-                "aborted": aborted,
+                "aborted": stop_reason == "cancelled",
                 "_received": time.monotonic(),
             }
         )
+        now = time.monotonic()
+        if (not self.dead and not self._acp_quota_seen and self._agy_bin
+                and now >= self._quota_cooldown_until and now - self._last_quota_probe_ts >= 2):
+            self._schedule_quota_refresh(emit_event=True)
 
     async def steer(self, text: str):
         del text
         raise Refused("Agy 当前不支持运行中插话，请等待本轮结束或发送排队消息。")
 
     async def abort(self):
-        self._turn_aborted = True
-        if self.session_id and not self.dead:
-            await self._send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": {"sessionId": self.session_id},
-                }
-            )
+        if not self.session_id or self.dead or not self._turn_active:
+            raise Refused("Agy 没有可停止的活动轮次，请等待执行结果。")
+        await self._send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": self.session_id},
+            }
+        )
 
     async def compact(self, instructions: str = "", *, timeout: int = 180):
         del instructions, timeout
@@ -1379,17 +1399,8 @@ async def list_agy_sessions(cfg, projects, query: str = "") -> list[dict]:
     proj_by_root = {p.root.resolve(): p for p in projects}
     if not proj_by_root:
         return []
-    env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
-    argv = [cfg.agy, "acp", "--stdio"]
-    if cfg.agy_skip_permissions:
-        argv.append("--dangerously-skip-permissions")
-    if (
-        cfg.agy_home
-        and cfg.agy_home.parent.name == ".gemini"
-        and cfg.agy_home.name != "antigravity-cli"
-    ):
-        argv.extend(["--app-data-dir", cfg.agy_home.name])
-    argv.extend(cfg.agy_extra_args)
+    env = _agy_env()
+    argv = [cfg.agy, "acp", "--stdio", *agy_data_args(cfg), *cfg.agy_extra_args]
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1402,7 +1413,7 @@ async def list_agy_sessions(cfg, projects, query: str = "") -> list[dict]:
             limit=4 * 1024 * 1024,
         )
     except OSError:
-        return []
+        raise Refused("无法启动 Agy 读取历史，请检查 CLI 路径。") from None
 
     req_id = 1
 
@@ -1425,15 +1436,15 @@ async def list_agy_sessions(cfg, projects, query: str = "") -> list[dict]:
                 raise TimeoutError
             line = await asyncio.wait_for(proc.stdout.readline(), rem)
             if not line:
-                return {}
+                raise Refused("Agy 在历史读取完成前断开连接。")
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and obj.get("id") == rid:
-                if obj.get("error"):
-                    return {}
-                return obj.get("result") or {}
+            if isinstance(obj, dict) and obj.get("id") == rid and "method" not in obj:
+                if obj.get("error") is not None or not isinstance(obj.get("result"), dict):
+                    raise Refused("Agy 未确认历史查询，请稍后刷新。")
+                return obj["result"]
 
     results: list[dict] = []
     try:
@@ -1444,40 +1455,56 @@ async def list_agy_sessions(cfg, projects, query: str = "") -> list[dict]:
                 "clientCapabilities": {},
             },
         )
-        seen: set[str] = set()
+        seen: set[tuple[Path, str]] = set()
         for root, proj in proj_by_root.items():
-            res = await call_acp("session/list", {"cwd": str(root)})
-            items = res.get("sessions") if isinstance(res, dict) else []
-            for item in items if isinstance(items, list) else []:
-                if not isinstance(item, dict):
-                    continue
-                sid = str(item.get("sessionId") or "")
-                icwd = str(item.get("cwd") or "")
-                if not sid or sid in seen:
-                    continue
-                if icwd and Path(icwd).resolve() != root:
-                    continue
-                title = brief(item.get("title") or "未命名会话", 90)
-                if query and query.casefold() not in title.casefold():
-                    continue
-                seen.add(sid)
-                updated_raw = item.get("updatedAt") or ""
-                results.append(
-                    {
-                        "project": proj,
-                        "sid": sid,
-                        "title": title,
-                        "modified": _parse_iso_ts(updated_raw),
-                        "updated_raw": str(updated_raw),
-                    }
-                )
+            params = {"cwd": str(root)}
+            cursors = set()
+            for _ in range(100):
+                res = await call_acp("session/list", params)
+                items = res.get("sessions")
+                if not isinstance(items, list):
+                    raise Refused("Agy 历史列表格式无效。")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    sid, cwd = item.get("sessionId"), item.get("cwd")
+                    if (not isinstance(sid, str) or not sid or Path(sid).name != sid
+                            or sid in (".", "..") or "\x00" in sid or (root, sid) in seen):
+                        continue
+                    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or Path(cwd).resolve() != root:
+                        continue
+                    title = brief(item.get("title") or "未命名会话", 90)
+                    if query and query.casefold() not in title.casefold():
+                        continue
+                    seen.add((root, sid))
+                    updated_raw = item.get("updatedAt") or ""
+                    results.append({
+                        "project": proj, "sid": sid, "title": title,
+                        "modified": _parse_iso_ts(updated_raw), "updated_raw": str(updated_raw),
+                    })
+                cursor = res.get("nextCursor")
+                if cursor is None or cursor == "":
+                    break
+                if not isinstance(cursor, str) or cursor in cursors:
+                    raise Refused("Agy 历史分页异常，无法确认完整列表。")
+                cursors.add(cursor)
+                params["cursor"] = cursor
+            else:
+                raise Refused("Agy 历史分页过多，无法确认完整列表。")
+    except Refused:
+        raise
     except (OSError, TimeoutError, ValueError):
-        pass
+        raise Refused("Agy 历史查询失败，未使用不完整的结果。") from None
     finally:
         if proc.stdin and not proc.stdin.is_closing():
             proc.stdin.close()
-        with contextlib.suppress(ProcessLookupError, TimeoutError):
+        with contextlib.suppress(ProcessLookupError):
             proc.terminate()
+        try:
             await asyncio.wait_for(proc.wait(), 1.5)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
     return results
 

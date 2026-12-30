@@ -1,10 +1,12 @@
 """Index saved Pi, Codex, and Agy sessions whose cwd matches an exact authorized project."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
 import stat
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +27,15 @@ class Saved:
     signature: str
     nodes: tuple
     backend: str = "pi"
+
+
+@dataclass(frozen=True)
+class _CodexEntry:
+    signature: str
+    root: Path
+    sid: str
+    metadata: tuple = ()
+    saved: Saved | None = None
 
 
 def sig(st):
@@ -97,19 +108,12 @@ def inspect(project, file):
                             and part.get("type") == "toolCall"
                             and isinstance(part.get("id"), str)
                         ):
-                            tool_calls[part["id"]] = (
-                                part.get("name") or "",
-                                part.get("arguments")
-                                if isinstance(part.get("arguments"), dict)
-                                else None,
-                            )
+                            tool_calls[part["id"]] = tool_desc(part.get("name") or "", part.get("arguments"))
                 if kind == "工具":
                     call_id = m.get("toolCallId")
                     call = tool_calls.get(call_id) if isinstance(call_id, str) else None
-                    tname = (call[0] if call else "") or m.get("toolName") or ""
-                    targs = call[1] if call else None
                     mark = "✗" if m.get("isError") else "✓"
-                    text = f"{mark} {tool_desc(tname, targs)}"
+                    text = f"{mark} {call or tool_desc(m.get('toolName') or '', None)}"
                 elif kind:
                     text = brief(visible_content(m), 100)
                 if kind == "你" and not first:
@@ -168,10 +172,16 @@ def _codex_db_meta(codex_home: Path, *, sid: str = "") -> dict[str, dict]:
     out: dict[str, dict] = {}
     if not codex_home.is_dir():
         return out
-    dbs = sorted(codex_home.glob("state_*.sqlite"), reverse=True)
-    for db_path in dbs[:2]:
+    dbs = []
+    for path in codex_home.glob("state_*.sqlite"):
+        version = path.stem.removeprefix("state_")
+        if version.isascii() and version.isdigit() and not path.is_symlink() and path.is_file():
+            dbs.append((int(version), path))
+    # Newer schemas take precedence. Ignore links before limiting the search
+    # so they cannot displace the current and previous database versions.
+    for _, db_path in sorted(dbs, reverse=True)[:2]:
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
         except sqlite3.Error:
             continue
         try:
@@ -204,12 +214,74 @@ def _codex_text_parts(content) -> str:
         return ""
     texts = []
     for part in content:
-        if isinstance(part, dict) and isinstance(part.get("text"), str):
+        if (isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text")
+                and isinstance(part.get("text"), str)):
             texts.append(part["text"])
     return "\n".join(texts)
 
 
+def _codex_tool_description(call):
+    name = call.get("name")
+    if not isinstance(name, str) or not name:
+        return "工具"
+    args = call.get("arguments") or call.get("input")
+    if isinstance(args, str):
+        with suppress(ValueError, RecursionError):
+            args = json.loads(args)
+    # A custom call may contain a complete patch or arbitrary text. Never
+    # substitute that raw input for a missing structured display target.
+    if not isinstance(args, dict):
+        args = {}
+    if name in ("shell", "shell_command", "exec_command"):
+        name = "commandExecution"
+        if isinstance(args.get("cmd"), str):
+            args = {"command": args["cmd"]}
+    elif name == "apply_patch":
+        name = "fileChange"
+    return tool_desc(name, args)
+
+
+def _codex_tool_mark(result):
+    # Returning text is not confirmation of success. Do not parse command
+    # output for status markers or expose the output in the history preview.
+    code = result.get("exit_code", result.get("exitCode"))
+    status = result.get("status")
+    if (
+        result.get("is_error") is True or result.get("isError") is True
+        or result.get("error") or result.get("success") is False
+        or status in ("failed", "error", "declined", "rejected")
+        or (type(code) is int and code != 0)
+    ):
+        return "✗"
+    if status in ("cancelled", "canceled", "interrupted", "aborted"):
+        return "■"
+    if (type(code) is int and code == 0) or result.get("success") is True or status in ("success", "succeeded"):
+        return "✓"
+    return "•"
+
+
 def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=None):
+    entry = _read_codex({project.root.resolve(): project}, file, codex_home, meta_map)
+    if entry.saved is None:
+        if entry.root != project.root.resolve():
+            raise Refused("会话的原工作目录与所选项目不符。")
+        raise Refused("会话已归档。")
+    return entry.saved
+
+
+def _metadata_key(meta):
+    if not meta:
+        return ()
+    # A warm search checks every matching row. Compare fixed-size fingerprints
+    # and sanitize only when constructing a preview. Do not retain raw prompts.
+    return tuple(
+        hashlib.sha256(value.encode("utf-8")).digest() if isinstance(value, str) else None
+        for value in (meta.get("name"), meta.get("title"), meta.get("first_user_message"))
+    )
+
+
+def _read_codex(projects, file: Path, codex_home: Path, meta_map) -> _CodexEntry:
+    """Match the header and read the body through one validated descriptor."""
     sessions_root = codex_home / "sessions"
     if (
         file.suffix != ".jsonl"
@@ -228,15 +300,22 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
         payload = h["payload"]
         sid = payload.get("id") or payload.get("session_id")
         cwd = payload.get("cwd")
-        if not isinstance(sid, str) or not sid or not isinstance(cwd, str) or not cwd:
+        if not isinstance(sid, str) or not sid or not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise Refused("Codex 会话头缺少必要标识。")
-        if Path(cwd).resolve() != project.root.resolve():
-            raise Refused("会话的原工作目录与所选项目不符。")
+        root = Path(cwd).resolve()
+        project = projects.get(root)
+        if meta_map is None:
+            meta_map = _codex_db_meta(codex_home, sid=sid)
+        meta = meta_map.get(sid, {})
+        if project is None or meta.get("archived"):
+            if sig(os.fstat(fd)) != sig(st):
+                raise Refused("会话正在更新，请刷新。")
+            return _CodexEntry(sig(st), root, sid)
 
         name = ""
         first = ""
         last = ""
-        nodes = []
+        nodes = deque(maxlen=36)
         calls = {}
         while line := f.readline(8 * 1024 * 1024 + 1):
             if len(line) > 8 * 1024 * 1024:
@@ -268,6 +347,8 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
                 rtype = pl.get("type")
                 if rtype == "message":
                     role = pl.get("role")
+                    if role not in ("user", "assistant"):
+                        continue
                     txt = brief(_codex_text_parts(pl.get("content")), 100)
                     if role == "user" and txt:
                         if not first:
@@ -278,43 +359,19 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
                         last = txt
                         nodes.append(f"Codex：{txt}")
                 elif rtype in ("function_call", "custom_tool_call"):
-                    cid = pl.get("call_id") or ""
-                    tname = pl.get("name") or rtype
-                    raw_args = pl.get("arguments") or pl.get("input")
-                    targs = {}
-                    if isinstance(raw_args, dict):
-                        targs = raw_args
-                    elif isinstance(raw_args, str):
-                        with suppress(ValueError):
-                            parsed = json.loads(raw_args)
-                            if isinstance(parsed, dict):
-                                targs = parsed
-                        if not targs and raw_args.strip():
-                            targs = {"command": raw_args}
-                    if cid:
-                        calls[cid] = (tname, targs)
+                    cid = pl.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        calls[cid] = _codex_tool_description(pl)
                 elif rtype in ("function_call_output", "custom_tool_call_output"):
-                    cid = pl.get("call_id") or ""
-                    tname, targs = calls.get(cid, ("工具", {}))
-                    mapped = (
-                        "commandExecution"
-                        if tname in ("shell", "shell_command", "exec_command")
-                        else "fileChange"
-                        if tname == "apply_patch"
-                        else tname
-                    )
-                    nodes.append(f"工具：✓ {tool_desc(mapped, targs)}")
+                    cid = pl.get("call_id")
+                    description = calls.pop(cid, "工具") if isinstance(cid, str) else "工具"
+                    nodes.append(f"工具：{_codex_tool_mark(pl)} {description}")
             elif etype == "compacted":
                 nodes.append("压缩：上下文压缩")
         if sig(os.fstat(fd)) != sig(st):
             raise Refused("会话正在更新，请刷新。")
 
-    if meta_map is None:
-        meta_map = _codex_db_meta(codex_home, sid=sid)
-    if meta_map and sid in meta_map:
-        meta = meta_map[sid]
-        if meta.get("archived"):
-            raise Refused("会话已归档。")
+    if meta:
         if isinstance(meta.get("name"), str) and meta["name"].strip():
             name = brief(meta["name"], 90)
         elif not name and isinstance(meta.get("title"), str) and meta["title"].strip():
@@ -324,7 +381,7 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
             if not last:
                 last = first
 
-    return Saved(
+    saved = Saved(
         project,
         file,
         sid,
@@ -332,9 +389,10 @@ def inspect_codex(project: Project, file: Path, codex_home: Path, *, meta_map=No
         last,
         st.st_mtime,
         sig(st),
-        tuple(nodes[-36:]),
+        tuple(nodes),
         backend="codex",
     )
+    return _CodexEntry(saved.signature, root, sid, _metadata_key(meta), saved)
 
 
 def inspect_agy(
@@ -349,12 +407,12 @@ def inspect_agy(
 ):
     resolved_home = agy_home.resolve()
     resolved_file = file.resolve(strict=False)
-    if not resolved_file.is_relative_to(resolved_home):
+    if resolved_file != file or not resolved_file.is_relative_to(resolved_home):
         raise Refused("会话不在已授权的 Agy 会话目录。")
     session_id = sid or file.stem
-    if not session_id:
+    if not session_id or session_id != file.stem or session_id in (".", ".."):
         raise Refused("缺少 Agy 会话标识。")
-    signature = f"agy:{session_id}:{updated_raw}"
+    signature = f"agy:{session_id}:{updated_raw}" if updated_raw and modified > 0 else ""
     mtime = modified
     if file.exists():
         f, _, st = _open_safe_jsonl(file)
@@ -366,7 +424,7 @@ def inspect_agy(
         project,
         file,
         session_id,
-        title or "Agy 会话",
+        brief(title, 90) or "Agy 会话",
         "",
         mtime,
         signature,
@@ -378,9 +436,12 @@ def inspect_agy(
 class Catalog:
     def __init__(self):
         self.cache = {}
+        self._codex_cache: dict[Path, _CodexEntry] = {}
         self.agy_cache = {}
 
     def _agy_file(self, cfg, sid: str) -> Path:
+        if not sid or Path(sid).name != sid or sid in (".", "..") or "\x00" in sid:
+            raise Refused("Agy 返回的会话标识无效。")
         conv = cfg.agy_home / "conversations" / f"{sid}.pb"
         if conv.exists():
             return conv
@@ -388,10 +449,14 @@ class Catalog:
 
     async def list_async(self, projects, query="", *, cfg=None, backend=None):
         projects = list(projects)
-        out = self.list(projects, query, cfg=cfg, backend=backend, include_agy_cache=False)
         allowed_backends = set(cfg.backends) if cfg else {"pi"}
         if backend:
             allowed_backends &= {backend}
+        out = []
+        if allowed_backends.intersection(("pi", "codex")):
+            out = await asyncio.to_thread(
+                self.list, projects, query, cfg=cfg, backend=backend, include_agy_cache=False
+            )
         if "agy" in allowed_backends and cfg is not None:
             rows = await list_agy_sessions(cfg, projects, query)
             new_agy = {}
@@ -409,10 +474,12 @@ class Catalog:
                 )
                 new_agy[(p.name, sid)] = s
                 out.append(s)
-            if not query:
-                self.agy_cache = new_agy
-            else:
-                self.agy_cache.update(new_agy)
+            names = {p.name for p in projects}
+            self.agy_cache = {
+                key: s for key, s in self.agy_cache.items()
+                if key[0] not in names or query.casefold() not in s.title.casefold()
+            }
+            self.agy_cache.update(new_agy)
         return sorted(out, key=lambda s: (-s.modified, s.project.name, str(s.file)))
 
     def list(self, projects, query="", *, cfg=None, backend=None, include_agy_cache=True):
@@ -430,7 +497,7 @@ class Catalog:
                 for file in p.sessions.glob("*.jsonl"):
                     try:
                         s = self.cache.get(("pi", p.name, file))
-                        if not s or s.signature != sig(file.lstat()):
+                        if not s or s.project != p or s.signature != sig(file.lstat()):
                             s = inspect(p, file)
                         keep["pi", p.name, file] = s
                         if query.casefold() in s.title.casefold():
@@ -439,6 +506,7 @@ class Catalog:
                         continue
 
         if "codex" in allowed_backends and cfg is not None:
+            codex_keep = {}
             codex_sessions = cfg.codex_home / "sessions"
             has_codex_dir = False
             with suppress(OSError):
@@ -450,77 +518,46 @@ class Catalog:
                 meta_map = _codex_db_meta(cfg.codex_home)
                 for file in codex_sessions.rglob("rollout-*.jsonl"):
                     try:
-                        st = file.lstat()
-                        file_sig = sig(st)
-                        matched = None
-                        for p in projects:
-                            cached = self.cache.get(("codex", p.name, file))
-                            if cached and cached.signature == file_sig:
-                                meta = meta_map.get(cached.sid)
-                                if meta and (meta.get("archived") or (
-                                    isinstance(meta.get("name"), str)
-                                    and meta["name"].strip()
-                                    and brief(meta["name"], 90) != cached.title
-                                )):
-                                    break
-                                matched = cached
-                                break
-                        if matched is None:
-                            matched = self._inspect_codex_any(
-                                proj_by_root, file, cfg.codex_home, meta_map
-                            )
-                        if matched is None:
-                            continue
-                        keep["codex", matched.project.name, file] = matched
-                        if query.casefold() in matched.title.casefold():
+                        entry = self._codex_cache.get(file)
+                        if entry is not None and entry.signature == sig(file.lstat()):
+                            project = proj_by_root.get(entry.root)
+                            meta = meta_map.get(entry.sid, {})
+                            if project is None or meta.get("archived"):
+                                # Never reuse a preview outside its project or after archival.
+                                codex_keep[file] = _CodexEntry(entry.signature, entry.root, entry.sid)
+                                continue
+                            if (entry.saved is None or entry.saved.project != project
+                                    or _metadata_key(meta) != entry.metadata):
+                                entry = None
+                        else:
+                            entry = None
+                        if entry is None:
+                            entry = _read_codex(proj_by_root, file, cfg.codex_home, meta_map)
+                        codex_keep[file] = entry
+                        matched = entry.saved
+                        if matched and query.casefold() in matched.title.casefold():
                             out.append(matched)
                     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                         continue
+            self._codex_cache = codex_keep
 
         if include_agy_cache and "agy" in allowed_backends and self.agy_cache:
-            proj_names = {p.name for p in projects}
+            by_name = {p.name: p for p in projects}
             for (pname, _), s in self.agy_cache.items():
-                if pname in proj_names and query.casefold() in s.title.casefold():
+                if (by_name.get(pname) == s.project and s.file.is_relative_to(cfg.agy_home)
+                        and query.casefold() in s.title.casefold()):
                     out.append(s)
 
-        self.cache = keep
+        if "pi" in allowed_backends:
+            self.cache = keep
         return sorted(out, key=lambda s: (-s.modified, s.project.name, str(s.file)))
 
-    @staticmethod
-    def _inspect_codex_any(proj_by_root, file: Path, codex_home: Path, meta_map):
-        if file.resolve() != file:
-            return None
-        f, _, _ = _open_safe_jsonl(file)
-        with f:
-            head_raw = f.readline(256 * 1024)
-        if not head_raw:
-            return None
-        h = json.loads(head_raw)
-        if h.get("type") != "session_meta" or not isinstance(h.get("payload"), dict):
-            return None
-        cwd = h["payload"].get("cwd")
-        if not isinstance(cwd, str) or not cwd:
-            return None
-        project = proj_by_root.get(Path(cwd).resolve())
-        if project is None:
-            return None
-        return inspect_codex(project, file, codex_home, meta_map=meta_map)
-
     def by_id(self, project, sid, *, cfg=None, backend=None):
-        hits = [
-            s
-            for s in self.list([project], cfg=cfg, backend=backend)
-            if s.sid == sid
-        ]
-        if not hits and cfg is not None and "agy" in cfg.backends and backend in (None, "agy"):
-            with suppress(RuntimeError):
-                hits = [
-                    s
-                    for s in asyncio.run(
-                        self.list_async([project], cfg=cfg, backend=backend)
-                    )
-                    if s.sid == sid
-                ]
+        if cfg is not None and "agy" in cfg.backends and backend in (None, "agy"):
+            items = asyncio.run(self.list_async([project], cfg=cfg, backend=backend))
+        else:
+            items = self.list([project], cfg=cfg, backend=backend)
+        hits = [s for s in items if s.sid == sid]
         if len(hits) != 1:
             raise Refused("该项目下找不到唯一的已保存会话。")
         return hits[0]

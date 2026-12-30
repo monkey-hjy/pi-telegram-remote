@@ -8,7 +8,7 @@ from http.client import HTTPException
 from typing import NamedTuple
 
 from .presentation import panel_blocks, probe_blocks
-from .rich import batches, flat, payload, plain, rich_blocks, split_units
+from .rich import RichFormatError, batches, flat, payload, plain, rich_blocks, split_units
 from .text import brief, clean
 
 log = logging.getLogger(__name__)
@@ -34,9 +34,9 @@ class ProbeResult(NamedTuple):
 
 class TelegramError(RuntimeError):
     def __init__(self, code, description="", retry=0):
-        self.code = code
-        self.retry = retry
-        super().__init__(f"Telegram {code}：" + brief(description, 180))
+        self.code = code if type(code) is int else 0
+        self.retry = retry if type(retry) is int and retry > 0 else 0
+        super().__init__(f"Telegram {self.code}：" + brief(description, 180))
 
 
 def copy_keyboard(blocks):
@@ -91,13 +91,30 @@ class Telegram:
                     d = json.loads(e.read(16384))
                 except (ValueError, UnicodeError):
                     raise TelegramError(e.code, "服务拒绝请求") from None
-            if not d.get("ok"):
+            if not isinstance(d, dict) or type(d.get("ok")) is not bool:
+                raise TelegramError(0, "服务回执异常，结果未知")
+            if not d["ok"]:
+                params = d.get("parameters")
                 raise TelegramError(
                     d.get("error_code", 0),
                     d.get("description", "请求失败"),
-                    d.get("parameters", {}).get("retry_after", 0),
+                    params.get("retry_after") if isinstance(params, dict) else 0,
                 )
-            return d["result"]
+            result = d.get("result")
+            valid = result is not None
+            if method == "getMe":
+                valid = (isinstance(result, dict) and type(result.get("id")) is int and result["id"] > 0
+                         and isinstance(result.get("username"), str) and bool(result["username"]))
+            elif method == "getWebhookInfo":
+                valid = isinstance(result, dict) and isinstance(result.get("url"), str)
+            elif method == "getUpdates":
+                valid = isinstance(result, list) and all(
+                    isinstance(u, dict) and type(u.get("update_id")) is int and u["update_id"] >= 0
+                    for u in result
+                )
+            if not valid:
+                raise TelegramError(0, "服务回执缺少有效结果，投递未确认")
+            return result
         except (OSError, HTTPException, ValueError):
             # Exceptions from urllib may contain the secret URL. Never propagate them.
             raise TelegramError(0, "网络错误，发送结果未知") from None
@@ -116,9 +133,9 @@ class Telegram:
         self, text, keyboard=None, mid=None, *, preformatted=False, language=None
     ):
         text = clean(text)
-        chunks = list(split_units(text, 3980))
-        if len(chunks) > 1:
-            text = chunks[0] + "\n…"
+        first = next(split_units(text, 3980), "")
+        if len(first) < len(text):
+            text = first + "\n…"
         payload = {
             "chat_id": self.owner,
             "text": text,
@@ -151,13 +168,15 @@ class Telegram:
             if mid and e.code == 400 and "not modified" in str(e).lower():
                 return mid
             raise
-        if (
-            not isinstance(r, dict)
-            or type(r.get("message_id")) is not int
-            or (mid is not None and r["message_id"] != mid)
-        ):
-            raise TelegramError(0, "兼容消息投递未确认，不重复发送")
+        self._check_receipt(r, mid)
         return r["message_id"]
+
+    @staticmethod
+    def _check_receipt(receipt, expected):
+        # A missing or unusable ID cannot identify an editable process card.
+        mid = receipt.get("message_id") if isinstance(receipt, dict) else None
+        if type(mid) is not int or mid <= 0 or (expected is not None and mid != expected):
+            raise TelegramError(0, "消息编号未获确认，不重复发送")
 
     async def native(self, blocks, keyboard=None, mid=None):
         req = {"chat_id": self.owner, "rich_message": payload(blocks)}
@@ -170,12 +189,7 @@ class Telegram:
         r = await self.call(
             "sendRichMessage" if mid is None else "editMessageText", **req
         )
-        if (
-            not isinstance(r, dict)
-            or type(r.get("message_id")) is not int
-            or (mid is not None and r["message_id"] != mid)
-        ):
-            raise TelegramError(0, "消息编号未获确认；不重复发送")
+        self._check_receipt(r, mid)
         rich = r.get("rich_message")
         if not self._warned_receipt and not (
             isinstance(rich, dict) and isinstance(rich.get("blocks"), list)
@@ -215,7 +229,7 @@ class Telegram:
                     return mid
                 if e.code not in (400, 404):
                     raise
-            except ValueError:
+            except RichFormatError:
                 pass
         return await self._text_card(text, keyboard, mid)
 
@@ -262,6 +276,8 @@ class Telegram:
                     if not keyboard or e.code != 400:
                         raise
                     await self.native(group)
+            except RichFormatError:
+                await fallback(group)
             except TelegramError as e:
                 if e.code not in (400, 404):
                     raise
@@ -298,7 +314,7 @@ class Telegram:
             notice = "任务已结束，临时过程已收起。"
         elif mode == "uncertain":
             notice = (
-                "任务已结束，结果投递未确认。可从控制台查看「最近答复」；不会自动重发。"
+                "任务已结束，结果投递未确认，不会自动重发。请先查看聊天记录，支持的引擎可用 /last。"
             )
         else:
             notice = "本次任务中断，待核实；临时过程已收起，没有自动重做。"
@@ -315,7 +331,10 @@ class Telegram:
 
         def returned(reply):
             content = reply.get("rich_message")
-            return content.get("blocks", []) if isinstance(content, dict) else []
+            blocks = content.get("blocks") if isinstance(content, dict) else None
+            if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+                return []
+            return blocks
 
         try:
             first = await self.native(panel_blocks("自检中\n临时过程卡"))
@@ -327,10 +346,14 @@ class Telegram:
             phase = "模拟进度：正在核对表格。"
             edited = await self.native(panel_blocks("自检中\n" + phase), mid=mid)
             edit_blocks = returned(edited)
-            if not any(
-                b.get("type") == "paragraph" and flat(b.get("text", "")) == phase
-                for b in edit_blocks
-            ):
+            try:
+                edited_ok = any(
+                    b.get("type") == "paragraph" and flat(b.get("text", "")) == phase
+                    for b in edit_blocks
+                )
+            except (TypeError, AttributeError, RecursionError):
+                edited_ok = False
+            if not edited_ok:
                 return ProbeResult(
                     False, "未通过：相同消息编号的编辑回执没有预期的原生内容。"
                 )

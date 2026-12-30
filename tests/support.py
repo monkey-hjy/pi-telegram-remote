@@ -1,9 +1,38 @@
 import asyncio
 import json
+import os
+import shlex
+import shutil
+import sys
+import unittest
 import uuid
+from unittest.mock import patch
 
 from pi_remote.config import Config, Project
 from pi_remote.telegram import Telegram
+
+
+def requires_cli(name, *, quota=False):
+    """Opt in before looking up installed binaries or using a signed-in account."""
+    cli_enabled = os.getenv("PI_REMOTE_TEST_REAL_CLI") == "1"
+    if quota and (not cli_enabled or os.getenv("PI_REMOTE_TEST_REAL_QUOTA") != "1"):
+        return unittest.skip(
+            "set PI_REMOTE_TEST_REAL_CLI=1 and PI_REMOTE_TEST_REAL_QUOTA=1 to query the signed-in account"
+        )
+    if not cli_enabled:
+        return unittest.skip("set PI_REMOTE_TEST_REAL_CLI=1 to run installed CLI tests")
+    return unittest.skipUnless(shutil.which(name), f"{name} CLI is not installed")
+
+
+def isolated_home(base):
+    return patch.dict(os.environ, {"HOME": str(base), "PATH": os.environ["PATH"]}, clear=True)
+
+
+def mock_cli(wrapper, script, *args):
+    """Run a Python fixture even when the workspace or interpreter path has spaces."""
+    command = shlex.join([sys.executable, str(script), *map(str, args)])
+    wrapper.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+    wrapper.chmod(0o700)
 
 
 def config(base, write=False):

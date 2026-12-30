@@ -469,6 +469,7 @@ def context_panel_blocks(
     message_count=None,
     note="",
     quota=None,
+    compact_hint="发送 /compact 或 /compact <保留重点> 可主动压缩上下文。",
 ):
     """上下文用量详情面板（统一呼吸卡片风）。"""
     blocks = [
@@ -481,7 +482,7 @@ def context_panel_blocks(
                 [bold("当前占用 "), code(ctx["bar"]), clean(" " + ctx["detail_line"])]
             )
         )
-        if ctx.get("high"):
+        if ctx.get("high") and compact_hint:
             blocks.append(
                 blockquote(
                     [para("提醒：上下文占用已超过 80%，建议发送 /compact 压缩以释放空间。")]
@@ -511,7 +512,8 @@ def context_panel_blocks(
     blocks.append(grid(("指标", "数值"), rows))
     if note:
         blocks.append(blockquote([para(note)]))
-    blocks.append(footer("发送 /compact 或 /compact <保留重点> 可主动压缩上下文"))
+    if compact_hint:
+        blocks.append(footer(compact_hint))
     return blocks
 
 
@@ -619,7 +621,7 @@ def compaction_report(
             [bold("当前上下文 "), code(ctx["bar"]), clean(" " + ctx["compact_line"])]
         )
     if summary and summary.strip():
-        summary_blocks = list(rich_blocks(summary[:3500]))
+        summary_blocks = list(rich_blocks(clean(summary)[:3500]))
         if summary_blocks:
             yield details("压缩摘要预览", summary_blocks)
     yield footer(f"耗时 {elapsed}")
@@ -660,6 +662,7 @@ def report(
     quota=None,
     show_quota=False,
     completed_label="✓ 任务完成",
+    supports_compact=True,
 ):
     # 严禁输出模型内部思考、公开思考摘要或未脱敏密钥；仅保留可观察事实与重要执行节点。
     label = {
@@ -707,7 +710,7 @@ def report(
     if show_quota:
         summary_lines.extend(quota_footer_lines(quota))
     yield footer("\n".join(summary_lines))
-    if ctx and ctx.get("high"):
+    if supports_compact and ctx and ctx.get("high"):
         yield blockquote(
             [para(f"提醒：当前上下文占用 {ctx['percent_text']}，可发送 /compact 压缩。")]
         )

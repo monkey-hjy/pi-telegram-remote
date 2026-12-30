@@ -1,31 +1,54 @@
-#!/bin/zsh -f
-# Run this file, do not source it. The token stays in this process and the bridge.
-emulate -L zsh
-unsetopt xtrace verbose
-setopt errexit nounset pipefail
+#!/bin/sh
+# 请直接运行，不要 source。交互式凭据由 Python 读取，不经过 shell。
+set +x
+set +v
+set -eu
 umask 077
 mode=run
-if (( $# == 1 )) && [[ $1 == --richcheck ]]; then mode=richcheck
-elif (( $# != 0 )); then print -u2 -- '用法：start-mac.command [--richcheck]'; exit 2; fi
-cd -- "${0:A:h}"
-export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin"
-[[ -f config.toml ]] || { print -u2 -- '缺少 config.toml。请先在 config.toml 配置 bot_token、allowed_user_ids 和项目目录。'; exit 2; }
-py=''
-for candidate in python3.12 python3 python3.11; do
-  if (( $+commands[$candidate] )) && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3,11))'; then py="$commands[$candidate]"; break; fi
-done
-[[ -n $py ]] || { print -u2 -- '需要 Python 3.11 或更高版本。'; exit 2; }
-if [[ $mode == run ]]; then "$py" -m pi_remote --config config.toml doctor; fi
-allowlist=$("$py" -c 'from pi_remote.config import load; print(", ".join(str(x) for x in load("config.toml").allowlist))')
-has_cfg_token=$("$py" -c 'from pi_remote.config import load; print("1" if load("config.toml").bot_token else "0")')
-print -- "允许私聊的白名单用户 ID：$allowlist（不是 Bot 的 ID）。如果不是你，请按 Ctrl+C，修改 config.toml。"
-if [[ $mode == richcheck ]]; then print -- '仅向首个白名单私聊发样例并检查 Telegram 回执；不抢占轮询、不启动 Pi。'
-else print -- '请使用没有被 Takopi 或其他程序接收消息的 Bot。'; fi
-if [[ $has_cfg_token != 1 && -z ${TELEGRAM_BOT_TOKEN:-} ]]; then
-  [[ -t 0 && -t 1 ]] || { print -u2 -- '请在 config.toml 中填写 bot_token，或设置 TELEGRAM_BOT_TOKEN 环境变量。'; exit 2; }
-  IFS= read -rs 'TELEGRAM_BOT_TOKEN?Telegram Bot Token（粘贴后按回车，不回显）：' || { print; exit 1; }
-  print
-  [[ -n $TELEGRAM_BOT_TOKEN ]] || { print -u2 -- '未输入 Token，未启动。'; exit 2; }
-  export TELEGRAM_BOT_TOKEN
+if [ "$#" -eq 1 ] && [ "$1" = --richcheck ]; then
+  mode=richcheck
+elif [ "$#" -ne 0 ]; then
+  printf '%s\n' '用法：start-mac.command [--richcheck]' >&2
+  exit 2
 fi
-exec "$py" -m pi_remote --config config.toml "$mode"
+
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+py=''
+for candidate in python3.12 python3 python3.14 python3.13 python3.11; do
+  if command -v "$candidate" >/dev/null 2>&1 &&
+     script_dir=$("$candidate" -I -c '
+import sys
+from pathlib import Path
+if sys.version_info < (3, 11):
+    sys.exit(1)
+print(Path(sys.argv[1]).resolve().parent)
+' "$0"); then
+    py=$(command -v "$candidate")
+    case "$py" in /*) ;; *) py="$PWD/$py" ;; esac
+    break
+  fi
+done
+if [ -z "$py" ]; then
+  printf '%s\n' '需要 Python 3.11 或更高版本。' >&2
+  exit 2
+fi
+
+# Finder 双击从脚本目录读取默认配置。显式相对路径按调用者工作目录解释。
+case "${PI_REMOTE_CONFIG:-}" in
+  '') config_file="$script_dir/config.toml" ;;
+  /*) config_file=$PI_REMOTE_CONFIG ;;
+  '~/'*) config_file="$HOME/${PI_REMOTE_CONFIG#\~/}" ;;
+  *) config_file="$PWD/$PI_REMOTE_CONFIG" ;;
+esac
+cd "$script_dir"
+if [ ! -f "$config_file" ]; then
+  printf '%s\n' '未找到配置。请将 config.example.toml 复制为 config.toml，或检查 PI_REMOTE_CONFIG。' >&2
+  exit 2
+fi
+if [ "$mode" = run ]; then
+  "$py" -m pi_remote --config "$config_file" doctor
+  printf '%s\n' '请核对个人数字 ID 白名单，确保没有其他程序同时接收这个 Bot 的消息。'
+else
+  printf '%s\n' '仅向首个白名单私聊发送样例并检查 Telegram 回执，不轮询、不调用模型。'
+fi
+exec "$py" -m pi_remote --config "$config_file" "$mode" --prompt-token

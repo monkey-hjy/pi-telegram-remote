@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import shutil
 import tempfile
 import threading
 import unittest
@@ -14,7 +13,7 @@ from unittest.mock import patch
 from pi_remote.codex import Codex
 from pi_remote.config import Config, Project
 from pi_remote.state import State
-from tests.support import until
+from tests.support import requires_cli, until
 
 
 class CaptureModel(BaseHTTPRequestHandler):
@@ -38,7 +37,7 @@ class CaptureModel(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-@unittest.skipUnless(shutil.which("codex"), "Codex CLI 未安装")
+@requires_cli("codex")
 class NativeCodexRequests(unittest.IsolatedAsyncioTestCase):
     async def test_new_and_resumed_threads_preserve_native_identity_and_instructions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,8 +96,8 @@ stream_max_retries = 0
                                 sid = backend.thread_id
                                 rollout = Path(backend.session_file)
                                 await backend.start_turn("Reply OK.")
-                                await until(lambda: len(server.requests) > index, 10)
-                                await until(lambda: not backend.active_turn_id, 10)
+                                await until(lambda index=index: len(server.requests) > index, 10)
+                                await until(lambda backend=backend: not backend.active_turn_id, 10)
                             finally:
                                 await backend.close()
                             request = server.requests[index]

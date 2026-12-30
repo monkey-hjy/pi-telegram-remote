@@ -59,8 +59,7 @@ class Pi:
         self.marker = "PI_REMOTE_READY_V3"
 
     async def start(self, config, project, sid, file, lease):
-        # 仅剥离 Telegram Bot Token，保留宿主机环境以与桌面端 Pi 行为一致。
-        env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
+        env = {k: v for k, v in os.environ.items() if k not in ("TELEGRAM_BOT_TOKEN", "PI_REMOTE_CONFIG")}
         env.update(
             PI_SKIP_VERSION_CHECK="1",
             PI_CODING_AGENT_DIR=str(config.agent),

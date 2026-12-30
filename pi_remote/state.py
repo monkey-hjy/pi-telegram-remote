@@ -3,10 +3,18 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
 from .config import Refused
+
+
+def check_state_directory(directory):
+    info = directory.stat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o777 != 0o700):
+        raise Refused("状态目录必须归当前账号所有且权限为 0700。")
 
 
 class Lease:
@@ -39,11 +47,7 @@ class State:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if (
-            self.directory.stat().st_uid != os.getuid()
-            or self.directory.stat().st_mode & 0o077
-        ):
-            raise Refused("状态目录必须归当前账号所有且权限为 0700。")
+        check_state_directory(self.directory)
         self.db = sqlite3.connect(self.directory / "bridge.sqlite3", timeout=5)
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -90,6 +94,8 @@ class State:
             return True
 
     def grant(self, item):
+        if not item.signature:
+            raise Refused("无法确认会话版本，未登记交接。请刷新历史后重试。")
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO releases VALUES (?,?)",
@@ -111,7 +117,7 @@ class State:
                 (str(item.file), item.signature),
             ).rowcount:
                 raise Refused(
-                    "占用状态未知：请先在电脑退出 Pi 并执行本地 handoff；手机不会抢写。"
+                    "占用状态未知：请先在电脑退出对应 CLI 并执行本地 handoff；手机不会抢写。"
                 )
 
     def start(self, run, project, sid, card, widget=False, *, scope=None):

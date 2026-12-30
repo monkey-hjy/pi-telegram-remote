@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import tempfile
 import threading
 import unittest
@@ -12,7 +11,7 @@ from unittest.mock import patch
 
 from pi_remote.bridge import Bridge
 from pi_remote.state import State
-from tests.support import FakeTelegram, config, message, until
+from tests.support import FakeTelegram, config, message, requires_cli, until
 
 PUBLIC = "公开摘要：正在核对两列示例。"
 PRIVATE = "synthetic-private-not-for-chat"
@@ -101,7 +100,7 @@ class Responses(BaseHTTPRequestHandler):
         event("response.completed", response=resp)
 
 
-@unittest.skipUnless(shutil.which("pi"), "requires installed Pi")
+@requires_cli("pi")
 class RealSummary(unittest.IsolatedAsyncioTestCase):
     async def test_native_responses_events_show_only_public_summary_then_remove_it(
         self,

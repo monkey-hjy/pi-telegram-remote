@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import shlex
-import shutil
 import sys
 import tempfile
 import threading
@@ -17,7 +16,7 @@ from unittest.mock import patch
 from pi_remote.bridge import Bridge
 from pi_remote.claude import Claude
 from pi_remote.state import State
-from tests.support import FakePi, FakeTelegram, config, message, until
+from tests.support import FakePi, FakeTelegram, config, message, requires_cli, until
 
 
 class LocalClaudeModel(BaseHTTPRequestHandler):
@@ -183,12 +182,12 @@ class BackgroundToolModel(ProxyToolModel):
         return [{"type": "text", "text": "后台结果已验证"}]
 
 
-@unittest.skipUnless(shutil.which("claude"), "Claude CLI 未安装")
+@requires_cli("claude")
 class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
     async def test_live_card_shows_thinking_public_text_usage_and_native_context(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
-            cfg, project = config(base)
+            cfg, _ = config(base)
             cfg = replace(cfg, backend="claude", backends=("claude",))
             native_config = base / "claude-config"
             native_config.mkdir()
@@ -202,7 +201,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                 "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                 "ANTHROPIC_AUTH_TOKEN": "PROXY_MANAGED",
             }}))
-            env = {"PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(native_config),
+            env = {"HOME": str(base), "PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(native_config),
                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "NO_PROXY": "127.0.0.1,localhost"}
             state = State(cfg.state)
             tg = FakeTelegram()
@@ -250,7 +249,9 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
                 cfg, project = config(base)
-                cfg = replace(cfg, backend="claude", backends=("claude",))
+                cfg = replace(
+                    cfg, backend="claude", backends=("claude",), claude_permission_mode="bypassPermissions"
+                )
                 native_config = base / "claude-config"
                 native_config.mkdir()
                 server = ThreadingHTTPServer(("127.0.0.1", 0), BackgroundToolModel)
@@ -266,14 +267,13 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                     "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                     "ANTHROPIC_AUTH_TOKEN": "PROXY_MANAGED",
                 }}))
-                env = {"PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(native_config),
+                env = {"HOME": str(base), "PATH": os.environ["PATH"], "CLAUDE_CONFIG_DIR": str(native_config),
                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "NO_PROXY": "127.0.0.1,localhost"}
                 state = State(cfg.state)
                 tg = FakeTelegram()
                 bridge = Bridge(cfg, state, tg, FakePi)
-                original_event = Claude._event
 
-                def capture(backend, event):
+                def capture(backend, event, server=server, original_event=Claude._event):
                     if event.get("type") == "system" and event.get("subtype") == "task_notification":
                         server.notified.set()
                     original_event(backend, event)
@@ -283,7 +283,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                         await bridge.update(message("启动后台任务，等待执行完成。"))
                         run = bridge.run
                         if action != "in_loop":
-                            await until(lambda: run.answer == "已启动后台任务", 20)
+                            await until(lambda run=run: run.answer == "已启动后台任务", 20)
                             self.assertIs(bridge.run, run)
                             self.assertTrue(bridge.backend._background_tasks)
                             self.assertFalse((project.root / "background-proof.txt").exists())
@@ -296,7 +296,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                             history = json.dumps(server.requests[2]["messages"])
                             self.assertIn("task-notification", history)
                             server.continue_response.set()
-                            await until(lambda: bridge.run is None, 10)
+                            await until(lambda bridge=bridge: bridge.run is None, 10)
                             self.assertEqual(run.answer, "后台结果已验证")
                             self.assertEqual(run.turns, 3)
                             self.assertEqual(run.usage["totalTokens"], 42)
@@ -305,7 +305,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn("已启动后台任务", visible)
                         else:
                             await bridge.stop(run.id)
-                            await until(lambda: bridge.run is None, 10)
+                            await until(lambda bridge=bridge: bridge.run is None, 10)
                             self.assertFalse(bridge.backend._background_tasks)
                             self.assertFalse((project.root / "background-proof.txt").exists())
                             self.assertIn("已停止", "\n".join(tg.visible(m) for m in tg.messages))
@@ -322,7 +322,9 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             cfg, project = config(base)
-            cfg = replace(cfg, backend="claude", backends=("claude",))
+            cfg = replace(
+                cfg, backend="claude", backends=("claude",), claude_permission_mode="bypassPermissions"
+            )
             native_config = base / "claude-config"
             native_config.mkdir()
             server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyToolModel)
@@ -403,7 +405,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
     async def test_native_effort_reaches_model_and_reply_reaches_telegram(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
-            cfg, project = config(base)
+            cfg, _ = config(base)
             cfg = replace(cfg, backend="claude", backends=("claude",))
             native_config = base / "claude-config"
             native_config.mkdir()
@@ -418,7 +420,7 @@ class NativeClaudeRequests(unittest.IsolatedAsyncioTestCase):
             env = {
                 "HOME": str(base), "PATH": os.environ["PATH"],
                 "CLAUDE_CONFIG_DIR": str(native_config),
-                "ANTHROPIC_API_KEY": "local-fixture-no-account",
+                "ANTHROPIC_API_KEY": "local-fixture",
                 "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "NO_PROXY": "127.0.0.1,localhost",

@@ -10,11 +10,9 @@ from unittest.mock import patch
 
 from pi_remote.backend import model_key
 from pi_remote.bridge import Bridge
-from pi_remote.claude import Claude
 from pi_remote.config import Refused
 from pi_remote.state import State
 from tests.support import FakePi, FakeTelegram, click, config, message, until
-
 
 LEVELS = ["low", "medium", "high", "xhigh", "max"]
 
@@ -30,6 +28,7 @@ class StreamProcess:
         self.fail = {}
         self.hold = set()
         self.clamp = False
+        self.settings_reply = None
         self.context = {"totalTokens": 1234, "rawMaxTokens": 200000, "maxTokens": 180000, "percentage": 1}
 
     def emit(self, msg):
@@ -57,6 +56,8 @@ class StreamProcess:
             ]}
         elif kind == "get_settings":
             response["response"] = {"applied": {"model": self.model, "effort": self.effort}}
+            if self.settings_reply is not None:
+                response["response"] = self.settings_reply
         elif kind == "get_context_usage":
             response["response"] = self.context
         elif kind == "apply_flag_settings":
@@ -403,6 +404,27 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         await until(lambda: self.bridge.run is None)
         self.assertIn("已停止", "\n".join(self.tg.visible(m) for m in self.tg.messages))
 
+    async def test_background_completion_crossing_stop_task_stays_completed(self):
+        run = await self.start()
+        self.process.emit({"type": "system", "subtype": "task_started", "task_id": "bg"})
+        self.process.result("后台任务执行中")
+        await until(lambda: run.answer == "后台任务执行中")
+        self.process.hold.add("stop_task")
+        stop = asyncio.create_task(self.bridge.update(message("/stop")))
+        await until(lambda: self.process.requests[-1].get("request", {}).get("subtype") == "stop_task")
+        request = self.process.requests[-1]
+        self.process.emit({"type": "system", "subtype": "task_updated", "task_id": "bg",
+                           "patch": {"status": "completed"}})
+        self.process.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        self.process.emit({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request["request_id"],
+        }})
+        await stop
+        await until(lambda: self.bridge.run is None)
+        self.assertIn("本轮回复结束", self.tg.visible(self.tg.counter))
+        self.assertNotIn("任务已停止", self.tg.visible(self.tg.counter))
+        self.assertFalse(any(r.get("request", {}).get("subtype") == "interrupt" for r in self.process.requests))
+
     async def test_result_without_text_uses_final_assistant_blocks(self):
         run = await self.start()
         for mid, text in (("old", "准备中"), ("final", "段落一"), ("final", "段落二")):
@@ -435,6 +457,55 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         await until(lambda: self.bridge.run is None)
         self.assertIn("已停止", "\n".join(self.tg.visible(m) for m in self.tg.messages))
 
+    async def test_normal_result_crossing_interrupt_ack_is_still_success(self):
+        run = await self.start()
+        await self.bridge.update(message("停止后不应继续"))
+        self.process.hold.add("interrupt")
+        stop = asyncio.create_task(self.bridge.update(message("/stop")))
+        await until(lambda: any(r.get("request", {}).get("subtype") == "interrupt" for r in self.process.requests))
+        request = next(r for r in self.process.requests if r.get("request", {}).get("subtype") == "interrupt")
+        self.process.result("正常收尾", stop_reason="end_turn")
+        await until(lambda: not self.bridge.backend._active)
+        self.process.emit({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request["request_id"],
+        }})
+        await stop
+        await until(lambda: self.bridge.run is None)
+        self.assertEqual(run.answer, "正常收尾")
+        self.assertIn("本轮回复结束", self.tg.visible(self.tg.counter))
+        self.assertNotIn("任务已停止", self.tg.visible(self.tg.counter))
+        self.assertEqual(sum(r["type"] == "user" for r in self.process.requests), 1)
+
+    async def test_stop_request_does_not_hide_unrelated_execution_error(self):
+        run = await self.start()
+        await self.bridge.update(message("/stop"))
+        self.process.result(None, subtype="error_during_execution", is_error=True,
+                            errors=["Cannot interrupt: permission denied"])
+        await until(lambda: self.bridge.run is None)
+        self.assertIn("permission denied", run.error)
+        self.assertIn("任务失败", self.tg.visible(self.tg.counter))
+        self.assertNotIn("任务已停止", self.tg.visible(self.tg.counter))
+
+    async def test_error_or_incomplete_result_stops_the_queue_even_with_partial_text(self):
+        for receipt in (
+            {"subtype": "success", "errors": "上游错误"},
+            {"subtype": "success", "errors": ["   "]},
+            {"subtype": "success", "error": "上游错误"},
+            {"subtype": "success", "stop_reason": "error"},
+            {"subtype": "success", "is_error": True},
+            {},
+        ):
+            with self.subTest(receipt=receipt):
+                run = await self.start()
+                await self.bridge.update(message("不应执行"))
+                self.process.emit({"type": "result", "result": "部分输出", **receipt})
+                await until(lambda: self.bridge.run is not run)
+                self.assertIsNone(self.bridge.run)
+                self.assertFalse(self.bridge.queue)
+                self.assertTrue(run.error)
+                self.assertIn("任务失败", self.tg.visible(self.tg.counter))
+                self.assertIn("部分输出", self.tg.visible(self.tg.counter))
+
     async def test_native_levels_menu_and_model_switch_apply_real_controls(self):
         await self.bridge.ensure()
         backend = self.bridge.backend
@@ -464,6 +535,34 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
             await backend.set_thinking_level("low")
         with self.assertRaises(Refused):
             await backend.set_thinking_level("1")
+
+    async def test_model_change_requires_fresh_applied_model_even_if_cache_matches(self):
+        await self.bridge.ensure()
+        for reply in ({}, {"applied": {"effort": "high"}}, {"applied": []}, ["bad response"]):
+            with self.subTest(reply=reply):
+                self.process.settings_reply = reply
+                with self.assertRaisesRegex(Refused, "未返回实际设置"):
+                    await self.bridge.configure("model", ("claude", "opus"))
+                self.assertFalse(self.state.get("recent"))
+
+    async def test_effort_change_requires_fresh_applied_effort(self):
+        await self.bridge.ensure()
+        self.process.settings_reply = {"applied": {"model": self.process.model}}
+        with self.assertRaisesRegex(Refused, "未返回实际设置"):
+            await self.bridge.backend.set_thinking_level("max")
+        self.assertNotIn("thinkingLevel", await self.bridge.backend.get_state())
+
+    async def test_contradictory_control_error_is_not_an_ack(self):
+        await self.bridge.ensure()
+        self.process.hold.add("set_model")
+        change = asyncio.create_task(self.bridge.backend.set_model("claude", "opus"))
+        await until(lambda: self.process.requests[-1].get("request", {}).get("subtype") == "set_model")
+        self.process.emit({"type": "control_response", "response": {
+            "subtype": "success", "request_id": self.process.requests[-1]["request_id"],
+            "error": "拒绝修改",
+        }})
+        with self.assertRaisesRegex(Refused, "拒绝修改"):
+            await change
 
     async def test_control_waits_for_ack_and_rejects_on_disconnect(self):
         await self.bridge.ensure()
@@ -502,6 +601,10 @@ class ClaudeProtocol(unittest.IsolatedAsyncioTestCase):
         run = await self.start()
         self.assertNotIn("thinkingLevel", self.bridge.info)
         self.assertEqual(await self.bridge.backend.get_available_thinking_levels(), [])
+        self.assertEqual(await self.bridge.backend.get_available_models(), [])
+        with self.assertRaisesRegex(Refused, "无法确认实际模型"):
+            await self.bridge.backend.set_model("claude", "opus")
+        self.assertFalse(any(r.get("request", {}).get("subtype") == "set_model" for r in self.process.requests))
         self.process.result("旧版仍可回复")
         await until(lambda: self.bridge.run is None)
         self.assertEqual(run.answer, "旧版仍可回复")

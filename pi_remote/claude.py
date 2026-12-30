@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from contextlib import suppress
 
@@ -24,6 +25,14 @@ USAGE_FIELDS = {
     "cache_read_input_tokens": "cacheRead", "cache_creation_input_tokens": "cacheWrite",
 }
 
+# Match a cancellation acknowledgement, never an unrelated error mentioning
+# the command (e.g. "Cannot interrupt: permission denied").
+INTERRUPT_ERROR = re.compile(
+    r"(?:(?:AbortError|Error):\s*)?(?:(?:The )?(?:request|operation|query|task) (?:was |has been )?)?"
+    r"(?:aborted|interrupted|cancelled|canceled)(?: by (?:the )?user)?[.!]?",
+    re.IGNORECASE,
+)
+
 
 class Claude:
     capabilities = CLAUDE_CAPABILITIES
@@ -31,7 +40,7 @@ class Claude:
     def __init__(self):
         self.proc = None
         self.reader = None
-        self.events = asyncio.Queue()
+        self.events = asyncio.Queue(maxsize=1024)
         self.dead = False
         self._next_id = 1
         self._pending = {}
@@ -39,6 +48,7 @@ class Claude:
         self._settings_supported = True
         self._active = False
         self._aborting = False
+        self._background_stopped = False
         self._answer = []
         self._assistant_id = None
         self._turn_messages = set()
@@ -57,29 +67,29 @@ class Claude:
         self._stream_message_id = None
         self._usage_completed = {}
         self._usage_messages = {}
+        self._usage_current = {}
         self._context_usage = None
         self._context_supported = True
         self._context_lock = asyncio.Lock()
         self._context_task = None
         self.session_id = None
-        self.session_file = None
         self.session_name = "未命名会话"
         self.model = ""
         self.thinking_level = None
+        self.backend = "claude"
 
     async def start(self, config, project, sid, file, lease):
         argv = [
-            "claude", "-p",
+            config.claude, "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--verbose", "--include-partial-messages",
-            "--permission-mode", "bypassPermissions",
+            "--permission-mode", config.claude_permission_mode,
         ]
         if sid:
             argv.extend(["--session-id", sid])
         self.session_id = sid
-        env = {**os.environ, "IS_SANDBOX": "1"}
-        env.pop("TELEGRAM_BOT_TOKEN", None)
+        env = {k: v for k, v in os.environ.items() if k not in ("TELEGRAM_BOT_TOKEN", "PI_REMOTE_CONFIG")}
         self.proc = await asyncio.create_subprocess_exec(
             *argv, cwd=project.root, env=env, pass_fds=(lease.fd,),
             stdin=asyncio.subprocess.PIPE,
@@ -135,11 +145,11 @@ class Claude:
                     response = msg.get("response", {})
                     future = self._pending.get(response.get("request_id"))
                     if future is not None and not future.done():
-                        if response.get("subtype") == "success":
+                        if response.get("subtype") == "success" and not response.get("error"):
                             future.set_result(response.get("response") or {})
                         else:
                             future.set_exception(Refused(
-                                "Claude：" + str(response.get("error") or "控制请求失败")
+                                "Claude：" + brief(response.get("error") or "控制请求失败", 180)
                             ))
                 elif msg.get("type") == "control_request":
                     # There is no interactive terminal to answer native dialogs.
@@ -159,6 +169,10 @@ class Claude:
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(Refused("Claude 连接已断开。"))
+            # If even critical events overflow, fail the run instead of losing
+            # its terminal event or blocking the reader behind a control RPC.
+            if self.events.full():
+                self.events.get_nowait()
             self.events.put_nowait({"type": "disconnected"})
 
     def _event(self, msg):
@@ -189,6 +203,8 @@ class Claude:
                     # an authoritative task snapshot; do not settle in between.
                     if status in ("completed", "failed"):
                         self._task_updates.add(task_id)
+                    elif self._aborting:
+                        self._background_stopped = True
             elif subtype == "task_notification" and task_id in self._known_background_tasks:
                 self._background_tasks.discard(task_id)
                 self._task_updates.discard(task_id)
@@ -230,9 +246,10 @@ class Claude:
                     self._thinking_started()
                 elif delta.get("type") == "text_delta":
                     text = delta.get("text", "")
-                    self.events.put_nowait({"type": "preview", "text": text})
+                    if self.events.qsize() < 64 and isinstance(text, str):
+                        self.events.put_nowait({"type": "preview", "text": text[:3000]})
                     visible = self._progress_filter.accept_delta(self._stream_message_id or "current", text)
-                    if visible:
+                    if visible and self.events.qsize() < 128:
                         self.events.put_nowait({"type": "public_update", "text": brief(visible, 800)})
         elif kind == "assistant":
             message = msg.get("message") or {}
@@ -249,7 +266,7 @@ class Claude:
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
                     self._answer.append(block["text"])
                     visible = self._progress_filter.accept_done(mid or "current", "\n\n".join(self._answer))
-                    if visible:
+                    if visible and self.events.qsize() < 128:
                         self.events.put_nowait({"type": "public_update", "text": brief(visible, 800)})
                 elif block.get("type") == "tool_use":
                     tool_id = block.get("id")
@@ -277,7 +294,18 @@ class Claude:
                     "durationMs": (time.monotonic() - tool["start"]) * 1000,
                 })
         elif kind == "result":
-            failed = bool(msg.get("is_error")) or msg.get("subtype", "success") != "success"
+            errors = msg.get("errors") or msg.get("error") or []
+            if not isinstance(errors, list):
+                errors = [errors]
+            failed = (bool(msg.get("is_error") or errors)
+                      or msg.get("subtype") != "success"
+                      or msg.get("stop_reason") in ("error", "failed"))
+            # An interrupt can cross a successful end_turn or an unrelated
+            # backend error. A request alone is not evidence of cancellation.
+            interrupted = msg.get("stop_reason") in ("aborted", "interrupted", "cancelled", "canceled") or (
+                self._aborting and failed and bool(errors)
+                and all(INTERRUPT_ERROR.fullmatch(str(error).strip()) for error in errors)
+            )
             answer = msg.get("result")
             if not isinstance(answer, str) or not answer:
                 answer = "\n\n".join(self._answer)
@@ -288,12 +316,10 @@ class Claude:
                 # usage_updated is authoritative; adding it again here doubles
                 # tokens already displayed during streaming.
                 "usage": {},
-                "stopReason": "aborted" if self._aborting else "error" if failed else "stop",
+                "stopReason": "aborted" if interrupted else "error" if failed else "stop",
             }
             if failed:
-                message["errorMessage"] = "\n".join(
-                    str(e) for e in (msg.get("errors") or [])
-                ) or answer or "Claude 执行失败。"
+                message["errorMessage"] = "\n".join(map(str, errors)) or answer or "Claude 执行失败。"
             turns = msg.get("num_turns")
             if type(turns) is not int or turns < 0:
                 turns = max(1, len(self._turn_messages) - self._reported_messages)
@@ -304,22 +330,23 @@ class Claude:
             tool_results = sum(t["done"] for t in self._tools.values())
             # Record protocol boundaries, never prompts, tool arguments or credentials.
             log.info(
-                "Claude result session=%s subtype=%s stop_reason=%s turns=%s tools=%s tool_results=%s error=%s background=%s pending_notifications=%s",
-                self.session_id, msg.get("subtype"), msg.get("stop_reason"),
+                "Claude result subtype=%s stop_reason=%s turns=%s tools=%s tool_results=%s error=%s background=%s pending_notifications=%s",
+                brief(msg.get("subtype"), 48), brief(msg.get("stop_reason"), 48),
                 turns, len(self._tools), tool_results, failed,
                 len(self._background_tasks), len(self._pending_notifications),
             )
             self.events.put_nowait({"type": "message_end", "message": message})
-            if failed or self._aborting:
-                self._settle()
+            if failed or interrupted:
+                self._settle(aborted=interrupted)
             else:
                 self._settle_if_idle()
 
-    def _settle(self):
+    def _settle(self, *, aborted):
         self.events.put_nowait({
-            "type": "agent_settled", "aborted": self._aborting, "turns": self._result_turns,
+            "type": "agent_settled", "aborted": aborted, "turns": self._result_turns,
         })
         self._active = False
+        self._aborting = False
         if self._context_task:
             self._context_task.cancel()
 
@@ -329,7 +356,7 @@ class Claude:
         if self._background_tasks or self._task_updates or self._pending_notifications:
             self.events.put_nowait({"type": "background_wait", "count": len(self._background_tasks)})
         else:
-            self._settle()
+            self._settle(aborted=self._background_stopped)
 
     def _model_turn(self, message_id):
         if not isinstance(message_id, str) or not message_id or message_id in self._turn_messages:
@@ -351,22 +378,17 @@ class Claude:
         return {dest: usage[src] for src, dest in USAGE_FIELDS.items()
                 if type(usage.get(src)) is int and usage[src] >= 0}
 
-    def _query_usage(self):
-        total = {}
-        for usage in self._usage_messages.values():
-            for key, value in usage.items():
-                total[key] = total.get(key, 0) + value
-        return total
-
     def _usage_total(self):
         total = dict(self._usage_completed)
-        for key, value in self._query_usage().items():
+        for key, value in self._usage_current.items():
             total[key] = total.get(key, 0) + value
         if total:
             total["totalTokens"] = sum(total.values())
         return total
 
-    def _emit_usage(self):
+    def _emit_usage(self, *, final=False):
+        if not final and self.events.qsize() >= 128:
+            return
         self.events.put_nowait({
             "type": "usage_updated", "total": self._usage_total(),
             "contextUsage": self._context_usage,
@@ -379,18 +401,25 @@ class Claude:
         current = self._usage_messages.setdefault(message_id, {})
         # Stream deltas and final assistant blocks repeat cumulative counters
         # for the same message. Older snapshots must not reset newer values.
+        changed = False
         for key, value in values.items():
-            current[key] = max(current.get(key, 0), value)
-        self._emit_usage()
+            if key in current and current[key] >= value:
+                continue
+            self._usage_current[key] = self._usage_current.get(key, 0) + value - current.get(key, 0)
+            current[key] = value
+            changed = True
+        if changed:
+            self._emit_usage()
 
     def _complete_usage(self, usage):
-        values = self._query_usage()
+        values = self._usage_current
         values.update(self._usage_values(usage))
         for key, value in values.items():
             self._usage_completed[key] = self._usage_completed.get(key, 0) + value
         self._usage_messages.clear()
+        self._usage_current.clear()
         self._stream_message_id = None
-        self._emit_usage()
+        self._emit_usage(final=True)
 
     async def _refresh_context(self):
         if not self.proc or self.dead or not self._context_supported:
@@ -423,7 +452,8 @@ class Claude:
             await self._refresh_context()
             await asyncio.sleep(5)
 
-    async def get_state(self):
+    async def get_state(self, *, require_setting=None):
+        applied = {}
         if self.proc and not self.dead and self._settings_supported:
             try:
                 settings = await self._send_control("get_settings")
@@ -431,11 +461,16 @@ class Claude:
                 if "Unsupported control request subtype" not in str(exc):
                     raise
                 self._settings_supported = False
+                self.thinking_level = None
             else:
                 # Use the CLI's applied values, including native defaults and caps.
-                applied = settings.get("applied") or {}
-                self.model = applied.get("model") or self.model
+                if isinstance(settings, dict) and isinstance(settings.get("applied"), dict):
+                    applied = settings["applied"]
+                if isinstance(applied.get("model"), str) and applied["model"]:
+                    self.model = applied["model"]
                 self.thinking_level = applied.get("effort")
+        if require_setting and not (isinstance(applied.get(require_setting), str) and applied[require_setting]):
+            raise Refused("Claude 未返回实际设置，请刷新后核实。")
         state = {
             "sessionId": self.session_id,
             "sessionName": self.session_name,
@@ -447,6 +482,8 @@ class Claude:
         return state
 
     async def get_available_models(self):
+        if not self._settings_supported:
+            return []
         return [("claude", m["value"]) for m in self._models]
 
     async def get_available_thinking_levels(self):
@@ -464,11 +501,13 @@ class Claude:
     async def set_model(self, provider, model_id):
         if provider != "claude":
             raise Refused("Claude 不支持该模型提供方。")
+        if not self._settings_supported:
+            raise Refused("当前 Claude 版本无法确认实际模型，请升级 CLI。")
         await self._send_control("set_model", {"model": model_id})
-        state = await self.get_state()
+        state = await self.get_state(require_setting="model")
         expected = {model_id}
         expected.update(m.get("resolvedModel") for m in self._models if m["value"] == model_id)
-        if self._settings_supported and self.model not in expected:
+        if not self._settings_supported or not self.model or self.model not in expected:
             raise Refused("Claude 未确认切换，请刷新模型列表。")
         return state
 
@@ -476,7 +515,7 @@ class Claude:
         if level not in await self.get_available_thinking_levels():
             raise Refused("Claude 当前模型不支持该推理档位，请刷新菜单。")
         await self._send_control("apply_flag_settings", {"settings": {"effortLevel": level}})
-        state = await self.get_state()
+        state = await self.get_state(require_setting="effort")
         if state.get("thinkingLevel") != level:
             raise Refused(f"Claude 未确认该推理档位，实际为 {state.get('thinkingLevel', '未知')}。")
         return state
@@ -488,14 +527,18 @@ class Claude:
         raise Refused("Claude 当前不支持中途插话，请将消息加入队列。")
 
     async def abort(self):
+        if not self._active:
+            return
         self._aborting = True
         try:
             for task_id in list(self._background_tasks):
                 await self._send_control("stop_task", {"task_id": task_id})
+                if not self._active:
+                    return
             await self._send_control("interrupt")
             # An idle CLI acknowledges interrupt without emitting another result.
             if self._active and self._have_result and not self._query_running and not self._background_tasks:
-                self._settle()
+                self._settle(aborted=True)
         except BaseException:
             self._aborting = False
             raise
@@ -524,6 +567,7 @@ class Claude:
             raise Refused("Claude 仍在处理上一条消息。")
         self._active = True
         self._aborting = False
+        self._background_stopped = False
         self._answer = []
         self._assistant_id = None
         self._turn_messages.clear()

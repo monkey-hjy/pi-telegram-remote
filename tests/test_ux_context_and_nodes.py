@@ -42,31 +42,31 @@ class ProgressAndFormatting(unittest.TestCase):
 
     def test_short_title_and_common_dir_prefix_helpers(self):
         self.assertEqual(short_title("排查测试并修复", 24), "排查测试并修复")
-        long_prompt = "根据 web_file 的 md 文档，你检查一下现在这个项目待完成的工作。我感觉页面打不开"
+        long_prompt = "根据示例项目的开发手册和操作说明，核对目录下所有示例文件并报告检查结果。"
         cut = short_title(long_prompt, 24)
         self.assertTrue(cut.endswith("…"))
         self.assertLessEqual(len(cut), 24)
-        self.assertEqual(cut, "根据 web_file 的 md 文档…")
+        self.assertEqual(cut, "根据示例项目的开发手册和操作说明…")
         self.assertEqual(short_title("a" * 40, 12), "a" * 11 + "…")
 
         prefix = extract_common_dir(
             [
-                "hotcontent-factory/TODO.md",
-                "hotcontent-factory/docs/api/workbench.md",
-                "hotcontent-factory/app/api/v1/auth.py",
+                "demo-project/TODO.md",
+                "demo-project/docs/usage.md",
+                "demo-project/src/example.py",
             ]
         )
-        self.assertEqual(prefix, "hotcontent-factory/")
+        self.assertEqual(prefix, "demo-project/")
         self.assertEqual(
-            strip_dir_prefix("hotcontent-factory/TODO.md", prefix), "TODO.md"
+            strip_dir_prefix("demo-project/TODO.md", prefix), "TODO.md"
         )
         self.assertEqual(
             strip_dir_prefix(
-                "cd hotcontent-factory && bash deploy/upgrade-console.sh plan",
+                "cd demo-project && bash scripts/check.sh demo",
                 prefix,
                 is_cmd=True,
             ),
-            "bash deploy/upgrade-console.sh plan",
+            "bash scripts/check.sh demo",
         )
         self.assertEqual(extract_common_dir(["only-one/a.py"]), "")
 
@@ -490,7 +490,6 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
 
     async def test_many_steps_prioritize_important_milestones_with_expandable_full_list(self):
         await self.b.update(message("大规模重构"))
-        r = self.b.run
         pi = self.b.pi
         pi.events.put_nowait({"type": "turn_start"})
         # 1 个关键编辑 + 12 个只读扫描
@@ -579,8 +578,8 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         long_prompt = (
-            "根据 web_file 的 md 文档，你检查一下现在这个项目待完成的工作。"
-            "我打开这个页面根本无法使用，为什么直接弹出配置页"
+            "根据示例项目的开发手册和操作说明，核对目录下所有示例文件并报告检查结果。"
+            "请将每个报告单独保存，方便后续复查。"
         )
         await self.b.update(message(long_prompt))
         r = self.b.run
@@ -599,19 +598,19 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "type": "text",
-                            "text": "工作台入口已经改好，正在做最终回归并核对台账。",
+                            "text": "已经更新示例，正在核对检查结果。",
                         },
                         *({"type": "toolCall", "id": f"c{i}"} for i in range(1, 7)),
                     ],
                     "usage": {"totalTokens": 1_615_350},
                 },
             },
-            # 2 次相邻极快编辑，共享 hotcontent-factory/ 目录
+            # 2 次相邻极快编辑，共享 demo-project/ 目录
             {
                 "type": "tool_execution_start",
                 "toolName": "edit",
                 "toolCallId": "c1",
-                "args": {"path": "hotcontent-factory/TODO.md"},
+                "args": {"path": "demo-project/TODO.md"},
             },
             {
                 "type": "tool_execution_end",
@@ -624,7 +623,7 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                 "type": "tool_execution_start",
                 "toolName": "edit",
                 "toolCallId": "c2",
-                "args": {"path": "hotcontent-factory/docs/api/workbench.md"},
+                "args": {"path": "demo-project/docs/usage.md"},
             },
             {
                 "type": "tool_execution_end",
@@ -639,7 +638,7 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                 "toolName": "bash",
                 "toolCallId": "c3",
                 "args": {
-                    "command": "cd hotcontent-factory && bash deploy/upgrade-console.sh plan"
+                    "command": "cd demo-project && bash scripts/check.sh demo"
                 },
             },
             {
@@ -654,7 +653,7 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                 "type": "tool_execution_start",
                 "toolName": "read",
                 "toolCallId": "c4",
-                "args": {"path": "hotcontent-factory/frontend/tests/orders.mjs"},
+                "args": {"path": "demo-project/tests/sample.mjs"},
             },
             {
                 "type": "tool_execution_end",
@@ -667,7 +666,7 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                 "type": "tool_execution_start",
                 "toolName": "read",
                 "toolCallId": "c5",
-                "args": {"path": "hotcontent-factory/app/api/v1/auth.py"},
+                "args": {"path": "demo-project/src/example.py"},
             },
             {
                 "type": "tool_execution_end",
@@ -682,7 +681,7 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
                 "toolName": "bash",
                 "toolCallId": "c6",
                 "args": {
-                    "command": "cd hotcontent-factory && export LD_LIBRARY_PATH=/tmp/hcf-con"
+                    "command": "cd demo-project && export LD_LIBRARY_PATH=/tmp/demo"
                 },
             },
         ]
@@ -697,28 +696,28 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
 
         # 单行精简标题
         self.assertEqual(blocks[0]["type"], "heading")
-        self.assertTrue(blocks[0]["text"].startswith("🟢 进行中 · 根据 web_file 的 md 文档…"))
+        self.assertTrue(blocks[0]["text"].startswith("🟢 进行中 · 根据示例项目的开发手册和操作说明…"))
         # Pi 进展放入原生 blockquote
         quotes = [b for b in blocks if b["type"] == "blockquote"]
         self.assertEqual(len(quotes), 1)
-        self.assertIn("工作台入口已经改好", plain(quotes[0]))
+        self.assertIn("已经更新示例", plain(quotes[0]))
         # 细线进度条 83% (5/6) + 缩写 tokens 1.62M
         non_details_text = "\n".join(plain(b) for b in blocks if b["type"] != "details")
         self.assertIn("━━━━━━━━╸─ 83% (5/6)", non_details_text)
         self.assertIn("1.62M tokens", non_details_text)
         # 公共目录前缀上提，连续编辑合并，慢耗时保留，0.0s 噪音消失
-        self.assertIn("最近关键动态 (hotcontent-factory/)", non_details_text)
-        self.assertIn("✓ 编辑 TODO.md、docs/api/workbench.md", non_details_text)
-        self.assertIn("✓ 运行 bash deploy/upgrade-console.sh plan · 4.1s", non_details_text)
+        self.assertIn("最近关键动态 (demo-project/)", non_details_text)
+        self.assertIn("✓ 编辑 TODO.md、docs/usage.md", non_details_text)
+        self.assertIn("✓ 运行 bash scripts/check.sh demo · 4.1s", non_details_text)
         self.assertNotIn("0.0s", non_details_text)
         # 只读成功被折叠，但只读失败保留在常驻动态；当前运行命令不重复出现
-        self.assertNotIn("frontend/tests/orders.mjs", non_details_text)
-        self.assertIn("✕ 读取 app/api/v1/auth.py · 失败", non_details_text)
+        self.assertNotIn("tests/sample.mjs", non_details_text)
+        self.assertIn("✕ 读取 src/example.py · 失败", non_details_text)
         self.assertEqual(non_details_text.count("LD_LIBRARY_PATH"), 1)
         # 折叠区包含全部 6 条节点
         details_blocks = [b for b in blocks if b["type"] == "details"]
         self.assertEqual(len(details_blocks), 1)
         self.assertIn("查看全部 6 条节点", plain(details_blocks[0]))
-        self.assertIn("orders.mjs", plain(details_blocks[0]))
+        self.assertIn("sample.mjs", plain(details_blocks[0]))
 
 

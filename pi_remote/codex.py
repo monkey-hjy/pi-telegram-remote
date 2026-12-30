@@ -9,8 +9,8 @@ import time
 from pathlib import Path
 
 from .backend import CODEX_CAPABILITIES
-from .config import Refused
-from .text import PublicSummaryFilter, brief, tool_desc, tool_label, tool_short_label, tool_target
+from .config import Config, Refused
+from .text import PublicSummaryFilter, brief
 
 log = logging.getLogger(__name__)
 
@@ -39,14 +39,14 @@ class Codex:
         self.model = ""
         self.model_provider = ""
         self.reasoning_effort = ""
-        self.approval_policy = "never"
-        self.sandbox = "danger-full-access"
+        self.approval_policy = Config.codex_approval_policy
+        self.sandbox = Config.codex_sandbox
         self.context_window: int | None = None
         self.message_count = 0
 
         self.models_cache: dict[str, dict] = {}
         self.active_turn_id = ""
-        self._turn_aborted = False
+        self._last_settled_id = ""
         self._turn_error = ""
         self._item_meta: dict[str, dict] = {}
         self._item_started_ms: dict[str, int] = {}
@@ -55,9 +55,14 @@ class Codex:
         self._token_last: dict = {}
         self._rate_limits_resp: dict = {}
         self._rate_limits_error: str = ""
+        self._quota_task: asyncio.Task | None = None
+        self._last_quota_update = 0.0
 
     async def start(self, config, project, sid, file, lease):
-        env = {k: v for k, v in os.environ.items() if k != "TELEGRAM_BOT_TOKEN"}
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("TELEGRAM_BOT_TOKEN", "PI_REMOTE_CONFIG")
+        }
         env["CODEX_HOME"] = str(config.codex_home)
         argv = [
             config.codex,
@@ -120,8 +125,11 @@ class Codex:
                     timeout=20,
                 )
             self._ingest_thread_response(res, project.root)
-            with contextlib.suppress(Refused, OSError):
-                await self._refresh_rate_limits()
+            if file and (self.thread_id != sid or (self.session_file and Path(self.session_file) != file)):
+                raise Refused("Codex 返回了不同的会话，已停止接手。")
+            if file and not self.session_file:
+                self.session_file = str(file)
+            self._schedule_quota_refresh()
             return await self.get_state()
         except BaseException:
             await self.close()
@@ -256,8 +264,8 @@ class Codex:
                 params = msg.get("params") or {}
                 if isinstance(method, str) and isinstance(params, dict):
                     self._handle_notification(method, params)
-        except (OSError, AttributeError):
-            pass
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+            log.warning("Codex 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
             if self.proc and self.proc.returncode is None and self.proc.stdin and not self.proc.stdin.is_closing():
@@ -294,15 +302,16 @@ class Codex:
         if method == "account/rateLimits/updated":
             rl = params.get("rateLimits")
             if isinstance(rl, dict):
+                self._last_quota_update = time.monotonic()
                 self._merge_rate_limits_update(rl)
                 self._enqueue({"type": "quota_updated"}, drop_if_full=True)
             return
         if method == "turn/started":
-            turn = params.get("turn") or {}
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             tid = turn.get("id")
             if isinstance(tid, str) and tid:
                 self.active_turn_id = tid
-            self._turn_aborted = False
+            self._last_settled_id = ""
             self._turn_error = ""
             self._summary_filter.reset()
             self._enqueue({"type": "turn_start", "_received": time.monotonic()})
@@ -332,9 +341,12 @@ class Codex:
                 )
             return
         if method == "error":
-            err = params.get("error") or {}
+            tid = params.get("turnId")
+            if tid and (tid == self._last_settled_id or (self.active_turn_id and tid != self.active_turn_id)):
+                return
+            err = params.get("error") if isinstance(params.get("error"), dict) else {}
             msg_text = brief(err.get("message") or "Codex 执行错误", 200)
-            if params.get("willRetry"):
+            if params.get("willRetry") is True:
                 self._enqueue(
                     {
                         "type": "auto_retry_start",
@@ -352,12 +364,21 @@ class Codex:
             )
             return
         if method == "turn/completed":
-            turn = params.get("turn") or {}
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            tid = turn.get("id")
+            if tid and (tid == self._last_settled_id or (self.active_turn_id and tid != self.active_turn_id)):
+                return
+            self._last_settled_id = tid or self.active_turn_id
             status = turn.get("status")
             err = turn.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                self._turn_error = brief(err["message"], 200)
-            if status == "failed" and self._turn_error:
+            if err is not None:
+                detail = err.get("message") if isinstance(err, dict) else ""
+                self._turn_error = brief(detail or self._turn_error or "Codex 返回执行错误。", 200)
+            # A non-retryable error takes priority over a contradictory success flag.
+            if status != "interrupted" and (status != "completed" or self._turn_error):
+                self._turn_error = self._turn_error or "Codex 未确认任务成功完成。"
+                if self._compact_future and not self._compact_future.done():
+                    self._compact_future.set_exception(Refused(self._turn_error))
                 self._enqueue(
                     {
                         "type": "message_end",
@@ -370,16 +391,19 @@ class Codex:
                         "_received": time.monotonic(),
                     }
                 )
-            aborted = self._turn_aborted or status == "interrupted"
             self.active_turn_id = ""
+            self._item_meta.clear()
+            self._item_started_ms.clear()
             self._summary_filter.reset()
             self._enqueue(
                 {
                     "type": "agent_settled",
-                    "aborted": aborted,
+                    "aborted": status == "interrupted",
                     "_received": time.monotonic(),
                 }
             )
+            if self.proc and not self.dead and time.monotonic() - self._last_quota_update >= 2:
+                self._schedule_quota_refresh()
 
     def _ingest_token_usage(self, tu: dict):
         total = tu.get("total")
@@ -564,27 +588,45 @@ class Codex:
 
     async def _refresh_models(self):
         cursor = None
+        seen = set()
         cache = {}
-        while True:
+        default = None
+        deadline = time.monotonic() + 15
+        for _ in range(100):
             params = {"limit": 100}
             if cursor:
                 params["cursor"] = cursor
-            res = await self.rpc("model/list", params, timeout=12)
-            data = res.get("data") if isinstance(res, dict) else []
-            for m in data if isinstance(data, list) else []:
-                if not isinstance(m, dict) or m.get("hidden"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Refused("Codex 模型刷新已超时，已保留原列表。")
+            res = await self.rpc("model/list", params, timeout=min(12, remaining))
+            if not isinstance(res, dict) or not isinstance(res.get("data"), list):
+                raise Refused("Codex 模型列表响应无效，已保留原列表。")
+            for m in res["data"]:
+                if not isinstance(m, dict):
+                    raise Refused("Codex 模型条目无效，已保留原列表。")
+                if m.get("hidden") is True:
                     continue
                 mid = m.get("model") or m.get("id")
-                if isinstance(mid, str) and mid:
-                    cache[mid] = m
-                    if not self.model and m.get("isDefault"):
-                        self.model = mid
-                        if not self.reasoning_effort:
-                            self.reasoning_effort = str(m.get("defaultReasoningEffort") or "")
-            cursor = res.get("nextCursor") if isinstance(res, dict) else None
-            if not cursor:
+                if not isinstance(mid, str) or not mid.strip():
+                    raise Refused("Codex 模型标识无效，已保留原列表。")
+                cache[mid] = m
+                if default is None and m.get("isDefault"):
+                    default = mid
+            cursor = res.get("nextCursor")
+            if cursor is None or cursor == "":
                 break
+            if not isinstance(cursor, str) or cursor in seen:
+                raise Refused("Codex 模型分页游标无效，已保留原列表。")
+            seen.add(cursor)
+        else:
+            raise Refused("Codex 模型分页过多，已保留原列表。")
+        # Apply only a complete snapshot, including a legitimately empty list.
         self.models_cache = cache
+        if not self.model and default:
+            self.model = default
+            if not self.reasoning_effort:
+                self.reasoning_effort = str(cache[default].get("defaultReasoningEffort") or "")
 
     @staticmethod
     def _merge_snapshot(base: dict, patch: dict) -> dict:
@@ -608,15 +650,24 @@ class Codex:
             resp["rateLimitsByLimitId"] = updated_map
         self._rate_limits_resp = resp
 
+    def _schedule_quota_refresh(self):
+        if self._quota_task is None or self._quota_task.done():
+            self._quota_task = asyncio.create_task(self._refresh_rate_limits())
+        return self._quota_task
+
     async def _refresh_rate_limits(self):
         try:
             res = await self.rpc("account/rateLimits/read", timeout=8)
             if isinstance(res, dict):
                 self._rate_limits_resp = res
                 self._rate_limits_error = ""
+                self._enqueue({"type": "quota_updated"}, drop_if_full=True)
         except Refused as exc:
             self._rate_limits_error = str(exc)
-            raise
+        except OSError:
+            self._rate_limits_error = "Codex 额度查询失败。"
+        finally:
+            self._last_quota_update = time.monotonic()
 
     @staticmethod
     def _format_window(win: dict, fallback_label: str, fallback_short: str) -> dict | None:
@@ -657,8 +708,7 @@ class Codex:
 
     async def get_account_quota(self, *, refresh: bool = True):
         if refresh and not self.dead:
-            with contextlib.suppress(Refused, OSError):
-                await self._refresh_rate_limits()
+            await asyncio.shield(self._schedule_quota_refresh())
         resp = self._rate_limits_resp
         if not isinstance(resp, dict) or not resp:
             if self._rate_limits_error:
@@ -805,6 +855,7 @@ class Codex:
         self.thread_name = name
 
     async def start_turn(self, text: str):
+        self._turn_error = ""
         params: dict = {
             "threadId": self.thread_id,
             "input": [{"type": "text", "text": text}],
@@ -815,8 +866,14 @@ class Codex:
             params["effort"] = self.reasoning_effort
         res = await self.rpc("turn/start", params, timeout=20)
         turn = res.get("turn") if isinstance(res, dict) else {}
-        if isinstance(turn, dict) and isinstance(turn.get("id"), str):
-            self.active_turn_id = turn["id"]
+        tid = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(tid, str) or not tid.strip():
+            # The prompt may already have been accepted. Close this connection
+            # without granting handoff or letting the next prompt run behind it.
+            self.dead = True
+            raise Refused("Codex 未确认任务编号，请核实原会话，不会自动重试。")
+        if tid != self._last_settled_id:
+            self.active_turn_id = tid
         return {"handled": False}
 
     async def steer(self, text: str):
@@ -832,16 +889,16 @@ class Codex:
         )
 
     async def abort(self):
-        self._turn_aborted = True
         if not self.active_turn_id:
-            return
+            raise Refused("Codex 没有可停止的活动轮次，请等待执行结果。")
         await self.rpc(
             "turn/interrupt",
             {"threadId": self.thread_id, "turnId": self.active_turn_id},
         )
 
     async def compact(self, instructions: str = "", *, timeout: int = 180):
-        del instructions
+        if instructions.strip():
+            raise Refused("Codex 暂不支持自定义压缩指令，请直接发送 /compact。")
         before = self._token_last.get("totalTokens") if self._token_last else None
         fut = asyncio.get_running_loop().create_future()
         self._compact_future = fut
@@ -893,6 +950,10 @@ class Codex:
         del event
 
     async def close(self) -> bool:
+        if self._quota_task and not self._quota_task.done():
+            self._quota_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._quota_task
         if not self.proc:
             return False
         if not self.dead and self.thread_id:

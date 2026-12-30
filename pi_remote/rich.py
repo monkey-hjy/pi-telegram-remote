@@ -5,6 +5,10 @@ import re
 from .text import clean
 
 
+class RichFormatError(ValueError):
+    """A local validation error raised before any Telegram request is sent."""
+
+
 def split_units(s, n):
     chunk = []
     units = 0
@@ -23,7 +27,8 @@ def split_units(s, n):
 _INLINE_RE = re.compile(
     r"\*\*([^*\n]+)\*\*|`([^`\n]+)`|(?<![\w*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\w*])"
 )
-_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+# An unmatched '[' must not rescan every following bracket on long model output.
+_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^)\s]+)\)")
 
 
 def inline(s):
@@ -56,23 +61,30 @@ def _list_item(line):
     if m := _BULLET_RE.match(line):
         nested = len(m[1].expandtabs(4)) >= 2
         mark = {" ": "☐ ", "x": "☑ ", "X": "☑ "}.get(m[2]) or ("◦ " if nested else "• ")
-        return [("    " if nested else "") + mark, *_parts(inline(m[3]))], len(m[3])
+        return [("    " if nested else "") + mark, *_parts(inline(m[3]))]
     if m := _ORDERED_RE.match(line):
         nested = len(m[1].expandtabs(4)) >= 2
         lead = ["    "] if nested else []
-        return [*lead, {"type": "bold", "text": f"{m[2]}."}, " ", *_parts(inline(m[3]))], len(m[3])
+        return [*lead, {"type": "bold", "text": f"{m[2]}."}, " ", *_parts(inline(m[3]))]
     return None
 
 
 def _list_blocks(items):
     """把连续列表项合并为段落块，超长时按条目切分。"""
     group, size = [], 0
-    for parts, cost in items:
-        if group and size + cost > 6000:
+    for parts in items:
+        rendered = flat(parts)
+        cost = len(rendered.encode())
+        if group and size + 1 + cost > 20000:
             yield {"type": "paragraph", "text": group}
             group, size = [], 0
+        if cost > 20000:
+            for part in split_units(rendered, 6000):
+                yield {"type": "paragraph", "text": part}
+            continue
         if group:
             group.append("\n")
+            size += 1
         group.extend(parts)
         size += cost
     if group:
@@ -105,7 +117,11 @@ def cells(line):
     return row + ["".join(cell).strip()]
 
 
-def rich_blocks(text):
+def rich_blocks(text, *, _depth=0):
+    if _depth >= 8:
+        for part in split_units(clean(text), 7000):
+            yield {"type": "paragraph", "text": part}
+        return
     lines = clean(text).split("\n")
     i = 0
     paragraph = []
@@ -220,8 +236,7 @@ def rich_blocks(text):
             while i < len(lines) and _QUOTE_RE.match(lines[i]):
                 quoted.append(_QUOTE_RE.match(lines[i])[1])
                 i += 1
-            inner = list(rich_blocks("\n".join(quoted)))
-            if inner:
+            for inner in batches(rich_blocks("\n".join(quoted), _depth=_depth + 1)):
                 yield {"type": "blockquote", "blocks": inner}
         elif item := _list_item(line):
             yield from flush()
@@ -305,7 +320,7 @@ def payload(blocks, *, draft=False):
 
     def check(ok):
         if not ok:
-            raise ValueError("不符合 Telegram InputRichMessage 的结构或容量限制。")
+            raise RichFormatError("不符合 Telegram InputRichMessage 的结构或容量限制。")
 
     def text(value, depth):
         check(depth <= 16)
