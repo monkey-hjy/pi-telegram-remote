@@ -584,8 +584,7 @@ class Codex:
             cursor = res.get("nextCursor") if isinstance(res, dict) else None
             if not cursor:
                 break
-        if cache:
-            self.models_cache = cache
+        self.models_cache = cache
 
     @staticmethod
     def _merge_snapshot(base: dict, patch: dict) -> dict:
@@ -752,7 +751,8 @@ class Codex:
 
     async def get_available_models(self):
         await self._refresh_models()
-        return sorted({("", mid) for mid in self.models_cache})
+        # model/list returns picker order. Keep it across pages and deduplicate by ID.
+        return [("", mid) for mid in self.models_cache]
 
     async def get_available_thinking_levels(self):
         if not self.models_cache:

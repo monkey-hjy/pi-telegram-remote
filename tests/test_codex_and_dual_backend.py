@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from pi_remote import __main__ as cli
 from pi_remote.bridge import Bridge
@@ -345,6 +346,31 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
                 await backend.start(self.cfg, self.p, "ignored", None, lease)
         self.assertEqual(backend.thread_id, "")
         self.assertIsNotNone(backend.proc.returncode)
+
+    async def test_model_menu_refreshes_and_preserves_codex_order_after_recents(self):
+        await self.b.ensure()
+        self.st.set("recent", [["", "gpt-5.4"]])
+        pages = [
+            {"data": [{"model": "gpt-6.3-astra"}, {"model": "hidden", "hidden": True}],
+             "nextCursor": "next"},
+            {"data": [{"model": "gpt-5.4"}, {"model": "gpt-6.2-sol"}]},
+            {"data": [{"model": "gpt-new"}]},
+            {"data": []},
+        ]
+        with patch.object(self.b.backend, "rpc", AsyncMock(side_effect=pages)) as rpc:
+            await self.b.models()
+            card = self.tg.counter
+            rows = self.tg.messages[card]["reply_markup"]["inline_keyboard"]
+            self.assertEqual(
+                [row[0]["text"].removeprefix("✓ ") for row in rows[:-1]],
+                ["gpt-5.4", "gpt-6.3-astra", "gpt-6.2-sol"],
+            )
+            self.assertEqual(rpc.await_args.args[1]["cursor"], "next")
+            await self.tap(card, "刷新")
+            self.assertTrue(self.tg.button(card, "gpt-new"))
+            await self.tap(card, "刷新")
+            self.assertIn("未返回可用模型", self.tg.visible(card))
+            self.assertEqual(self.b.backend.models_cache, {})
 
     async def test_codex_full_turn_models_compact_and_switch_to_pi(self):
         # 1. 打开控制台，验证 Codex 标签与引擎切换按钮

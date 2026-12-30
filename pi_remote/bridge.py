@@ -867,9 +867,13 @@ class Bridge:
                 str(e), [[B("重试", "models"), B("返回", "home")]], mid
             )
         recent = [tuple(x) for x in self.db.get("recent", [])]
+        keep_order = self._active_backend_name() == "codex"
         options = sorted(
             raw_models,
-            key=lambda x: (recent.index(x) if x in recent else len(recent), *x),
+            key=lambda x: (
+                recent.index(x) if x in recent else len(recent),
+                () if keep_order else x,
+            ),
         )
         selected = model_key((await self.backend.get_state()).get("model"))
         opts, page, pages = paginate(options, page)

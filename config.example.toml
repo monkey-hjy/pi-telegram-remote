@@ -25,6 +25,9 @@ live_preview = false
 
 # 可选：Codex CLI 配置（启用 [codex] 或配置 backends = ["pi", "codex"] 后可用）
 # [codex]
+# 若本机已有 Codex 桌面端管理的自动更新包，可将 bin 设成它的绝对路径，
+# 例如 /home/user/.codex/packages/app-server-daemon/current/bin/codex。
+# 保留 current 链接，确保新会话跟随更新。已连接的会话继续使用原版本。
 # bin = "codex"
 # home = "~/.codex"
 # approval_policy = "never"        # 可选：untrusted | on-failure | on-request | never
