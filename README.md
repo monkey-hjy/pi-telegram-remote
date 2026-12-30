@@ -129,4 +129,4 @@ python3 -m unittest discover -v
 
 测试不需要 Telegram 凭据。安装了 Pi 时，集成测试在临时目录中，先用真实 Pi CLI 创建命名历史，再让桥接查找并接手原会话，直接通过 Pi 原生 `bash` 和 `write` 工具执行命令与修改文件、释放并继续。模型接口只连 `127.0.0.1` 上的固定测试响应，Telegram 是模拟端。未安装 Pi 会跳过该用例。
 
-[配置示例](config.example.toml) · [产品设计稿](设计文档.md) · [systemd 示例](deploy/pi-telegram-remote.service.example)。
+[配置示例](config.example.toml) · [产品设计稿](设计文档.md) · [systemd 示例](deploy/pi-telegram-remote.service.example) · [开源推进计划](开源推进计划.md)。
