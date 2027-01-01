@@ -8,7 +8,7 @@ import os
 import time
 from pathlib import Path
 
-from .backend import CODEX_CAPABILITIES
+from .backend import CODEX_CAPABILITIES, QuestionRequests, question_text, tool_question
 from .config import Config, Refused
 from .text import PublicSummaryFilter, brief
 
@@ -34,6 +34,9 @@ class Codex:
 
         self.project_root: Path | None = None
         self.thread_id = ""
+        # Leave the native launch defaults alone unless the user requests a
+        # mode. In particular, request_user_input is Plan-only in some CLIs.
+        self.collaboration_mode = None
         self.session_file = ""
         self.thread_name = ""
         self.model = ""
@@ -46,8 +49,11 @@ class Codex:
 
         self.models_cache: dict[str, dict] = {}
         self.active_turn_id = ""
+        self._starting_turn: asyncio.Future | None = None
         self._last_settled_id = ""
         self._turn_error = ""
+        self._questions = QuestionRequests()
+        self._questions_blocked = False
         self._item_meta: dict[str, dict] = {}
         self._item_started_ms: dict[str, int] = {}
         self._compact_future: asyncio.Future | None = None
@@ -181,6 +187,8 @@ class Codex:
         self._next_id += 1
         fut = asyncio.get_running_loop().create_future()
         self.pending[req_id] = fut
+        if method == "turn/start":
+            self._starting_turn = fut
         body: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             body["params"] = params
@@ -191,9 +199,72 @@ class Codex:
             raise Refused(f"Codex 请求 {method} 超时；请核实状态，不自动重试。") from None
         finally:
             self.pending.pop(req_id, None)
+            if self._starting_turn is fut:
+                self._starting_turn = None
+
+    def _bind_turn(self, result) -> bool:
+        turn = result.get("turn") if isinstance(result, dict) else None
+        tid = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(tid, str) or not tid.strip():
+            return False
+        if tid != self._last_settled_id and tid != self.active_turn_id:
+            self._questions.clear()
+            self.active_turn_id = tid
+        return True
+
+    def _question_event(self, req_id, params: dict) -> dict | None:
+        if not isinstance(params, dict) or params.keys() - {
+            "threadId", "turnId", "itemId", "questions", "isBlocking", "autoResolutionMs",
+        }:
+            return None
+        thread, turn, item = params.get("threadId"), params.get("turnId"), params.get("itemId")
+        proc = self.proc
+
+        def active():
+            return (self.proc is proc and not self.dead and not self._questions_blocked and not self._turn_error
+                    and self.thread_id == thread and self.active_turn_id == turn)
+
+        if (not active() or not thread or not turn or not isinstance(item, str)
+                or not item.strip() or item in self._item_meta):
+            return None
+        raw = params.get("questions")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 3:
+            return None
+        keys, questions = [], []
+        for q in raw:
+            if not isinstance(q, dict) or q.keys() - {"id", "question", "header", "options", "isOther", "isSecret"}:
+                return None
+            key, other = q.get("id"), q.get("isOther", False)
+            # App/connector tool approvals can arrive over this very same RPC.
+            if (not question_text(key) or key in keys or type(other) is not bool
+                    or key.startswith(("mcp_tool_call_approval", "codex-mcp-conversation-grant-"))):
+                return None
+            question = tool_question(q, free_text=other or q.get("options") is None)
+            if not question:
+                return None
+            keys.append(key)
+            questions.append(question)
+
+        blocking, ms = params.get("isBlocking", True), params.get("autoResolutionMs")
+        if type(blocking) is not bool or (ms is not None and (type(ms) is not int or not 0 < ms < 2**64)):
+            return None
+        # Older servers give an explicit deadline. Newer nonblocking requests
+        # use the native client's 60 s grace + 60 s countdown.
+        timeout = (None if blocking else 120) if ms is None else ms / 1000
+
+        async def reply(answers):
+            mapped = {key: {"answers": values} for key, values in zip(keys, answers or [])}
+            await self._send({"jsonrpc": "2.0", "id": req_id, "result": {"answers": mapped}})
+
+        return self._questions.event(req_id, questions, reply, active, source=params, item_id=item,
+                                     timeout=timeout, auto_cancel=True)
 
     async def _reply_server_request(self, req_id, method: str, params: dict):
         """处理 Codex app-server 主动发来的审批/用户输入请求，避免无终端阻塞。"""
+        if type(req_id) is not int and not (isinstance(req_id, str) and req_id.strip()):
+            return
+        if method != "item/tool/requestUserInput":
+            self._questions.revoke(req_id)
         if method in (
             "item/commandExecution/requestApproval",
             "item/fileChange/requestApproval",
@@ -204,6 +275,12 @@ class Codex:
         elif method == "item/permissions/requestApproval":
             result = {"permissions": {}}
         elif method == "item/tool/requestUserInput":
+            if req_id in self._questions:
+                if self._questions.replayed(req_id, params):
+                    return
+            elif not self.events.full() and (event := self._question_event(req_id, params)):
+                self._enqueue(event)
+                return  # Never wait for a human in the RPC reader.
             result = {"answers": {}}
         else:
             await self._send(
@@ -221,7 +298,12 @@ class Codex:
             return
         if self.events.full():
             with contextlib.suppress(asyncio.QueueEmpty):
-                self.events.get_nowait()
+                oldest = self.events.get_nowait()
+                if oldest.get("type") == "user_question" and oldest["valid"]():
+                    # Losing a live question would strand the tool. Terminal
+                    # events revoke it before enqueueing and always get through.
+                    self.events.put_nowait(oldest)
+                    return
         with contextlib.suppress(asyncio.QueueFull):
             self.events.put_nowait(event)
 
@@ -245,6 +327,8 @@ class Codex:
                         )
                     continue
                 if "id" in msg:
+                    if type(msg["id"]) is not int:  # our outbound RPC IDs are integers, never booleans
+                        continue
                     fut = self.pending.get(msg["id"])
                     if fut and not fut.done():
                         if "error" in msg and msg["error"] is not None:
@@ -258,7 +342,12 @@ class Codex:
                                 Refused("Codex：" + brief(text or "请求被拒绝", 180))
                             )
                         else:
-                            fut.set_result(msg.get("result") or {})
+                            result = msg.get("result") or {}
+                            # A server request may already be buffered in the same
+                            # read batch, before the start_turn caller wakes up.
+                            if fut is self._starting_turn:
+                                self._bind_turn(result)
+                            fut.set_result(result)
                     continue
                 method = msg.get("method")
                 params = msg.get("params") or {}
@@ -268,6 +357,7 @@ class Codex:
             log.warning("Codex 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
+            self._questions.clear()
             if self.proc and self.proc.returncode is None and self.proc.stdin and not self.proc.stdin.is_closing():
                 self.proc.stdin.close()
             for fut in self.pending.values():
@@ -279,6 +369,15 @@ class Codex:
 
     def _handle_notification(self, method: str, params: dict):
         if params.get("threadId") and self.thread_id and params["threadId"] != self.thread_id:
+            return
+        if method in ("serverRequest/resolved", "$/cancelRequest"):
+            if params.get("turnId", self.active_turn_id) == self.active_turn_id:
+                self._questions.revoke(params.get("requestId" if method == "serverRequest/resolved" else "id"))
+            return
+        if method in ("thread/closed", "thread/archived", "turn/interrupted"):
+            if params.get("turnId", self.active_turn_id) == self.active_turn_id:
+                self._questions.clear()
+                self._questions_blocked = True
             return
         if method == "thread/started":
             thread = params.get("thread")
@@ -310,6 +409,9 @@ class Codex:
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             tid = turn.get("id")
             if isinstance(tid, str) and tid:
+                if self.active_turn_id and tid != self.active_turn_id:
+                    self._questions.clear()
+                    return  # a different turn cannot take over the submitted one
                 self.active_turn_id = tid
             self._last_settled_id = ""
             self._turn_error = ""
@@ -344,6 +446,7 @@ class Codex:
             tid = params.get("turnId")
             if tid and (tid == self._last_settled_id or (self.active_turn_id and tid != self.active_turn_id)):
                 return
+            self._questions.clear()
             err = params.get("error") if isinstance(params.get("error"), dict) else {}
             msg_text = brief(err.get("message") or "Codex 执行错误", 200)
             if params.get("willRetry") is True:
@@ -365,9 +468,10 @@ class Codex:
             return
         if method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-            tid = turn.get("id")
+            tid = turn.get("id") or params.get("turnId")
             if tid and (tid == self._last_settled_id or (self.active_turn_id and tid != self.active_turn_id)):
                 return
+            self._questions.clear()
             self._last_settled_id = tid or self.active_turn_id
             status = turn.get("status")
             err = turn.get("error")
@@ -507,6 +611,8 @@ class Codex:
             return
         itype = item.get("type")
         iid = item.get("id") or ""
+        if params.get("turnId", self.active_turn_id) == self.active_turn_id:
+            self._questions.revoke_item(iid)
         if itype == "reasoning":
             summary = item.get("summary")
             if isinstance(summary, list):
@@ -855,6 +961,8 @@ class Codex:
         self.thread_name = name
 
     async def start_turn(self, text: str):
+        self._questions.clear()
+        self._questions_blocked = False
         self._turn_error = ""
         params: dict = {
             "threadId": self.thread_id,
@@ -864,16 +972,29 @@ class Codex:
             params["model"] = self.model
         if self.reasoning_effort and self.reasoning_effort != "off":
             params["effort"] = self.reasoning_effort
-        res = await self.rpc("turn/start", params, timeout=20)
-        turn = res.get("turn") if isinstance(res, dict) else {}
-        tid = turn.get("id") if isinstance(turn, dict) else None
-        if not isinstance(tid, str) or not tid.strip():
+        if self.collaboration_mode:
+            if not self.model:
+                raise Refused("请先在 /menu 选择一个 Codex 模型，再切换协作模式。")
+            params["collaborationMode"] = {
+                "mode": self.collaboration_mode,
+                "settings": {
+                    "model": self.model,
+                    "reasoning_effort": params.get("effort"),
+                    "developer_instructions": None,  # use Codex's native mode instructions
+                },
+            }
+        try:
+            res = await self.rpc("turn/start", params, timeout=20)
+        except BaseException:
+            self._questions_blocked = True
+            self._questions.clear()
+            raise
+        if not self._bind_turn(res):
             # The prompt may already have been accepted. Close this connection
             # without granting handoff or letting the next prompt run behind it.
             self.dead = True
+            self._questions.clear()
             raise Refused("Codex 未确认任务编号，请核实原会话，不会自动重试。")
-        if tid != self._last_settled_id:
-            self.active_turn_id = tid
         return {"handled": False}
 
     async def steer(self, text: str):
@@ -891,10 +1012,16 @@ class Codex:
     async def abort(self):
         if not self.active_turn_id:
             raise Refused("Codex 没有可停止的活动轮次，请等待执行结果。")
-        await self.rpc(
-            "turn/interrupt",
-            {"threadId": self.thread_id, "turnId": self.active_turn_id},
-        )
+        self._questions.clear()
+        self._questions_blocked = True
+        try:
+            await self.rpc(
+                "turn/interrupt",
+                {"threadId": self.thread_id, "turnId": self.active_turn_id},
+            )
+        except BaseException:
+            self._questions_blocked = False
+            raise
 
     async def compact(self, instructions: str = "", *, timeout: int = 180):
         if instructions.strip():
@@ -950,6 +1077,8 @@ class Codex:
         del event
 
     async def close(self) -> bool:
+        self._questions_blocked = True
+        self._questions.clear()
         if self._quota_task and not self._quota_task.done():
             self._quota_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

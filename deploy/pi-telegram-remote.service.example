@@ -18,7 +18,8 @@ Environment=PI_REMOTE_CONFIG=/etc/pi-telegram-remote/config.toml
 ExecStart=/usr/bin/python3 -m pi_remote run
 Restart=on-failure
 RestartSec=10
-KillMode=control-group
+# 先让桥接进程关闭所有话题的 CLI 并核对交接。超时后清理整个服务进程组。
+KillMode=mixed
 TimeoutStopSec=40
 UMask=0077
 NoNewPrivileges=true

@@ -23,10 +23,11 @@ from .backend import (
 from .claude import Claude
 from .codex import Codex
 from .config import BACKEND_ALIASES, Refused
+from .questions import QuestionInbox
 from .rich import payload
 from .rpc import Pi
 from .sessions import Catalog, Saved, inspect, inspect_agy, inspect_codex, sig
-from .telegram import TelegramError
+from .telegram import TelegramError, private_route
 from .text import (
     brief,
     clean,
@@ -63,6 +64,14 @@ BRIDGE_COMMANDS = {
     "menu",
     "cancel",
     "richcheck",
+    "topics",
+    "topic",
+    "projects",
+    "worktree",
+    "tasks",
+    "monitor",
+    "answer",
+    "plan",
     "permissions",
     "grant",
     "stop",
@@ -162,6 +171,8 @@ class Run:
     context_usage: dict | None = None
     usage_baseline: dict = field(default_factory=dict)
     quota: dict | None = None
+    pending_prompt: str = ""
+    prompt_deadline: float = 0.0
 
     def add_milestone(
         self,
@@ -220,6 +231,7 @@ class Bridge:
         self.db = state
         self.tg = tg
         self.ui = Panels(tg)
+        self.questions = QuestionInbox(self)
         self.make_pi = pi_factory
         self.make_codex = codex_factory
         self.make_agy = agy_factory
@@ -268,6 +280,8 @@ class Bridge:
         self.active_chat = self.cfg.owner
         self.scope = (self.bot_id, self.active_chat)
         self.next_cleanup = 0.0
+        self.last_activity = time.monotonic()
+        self.last_result = None
 
     @property
     def pi(self):
@@ -396,6 +410,7 @@ class Bridge:
             raise Refused(f"请先停止当前任务，等 {label} 确认后再释放或切换。")
         if self.compacting:
             raise Refused("正在压缩上下文，请等待完成或先取消压缩后再释放。")
+        await self.questions.cancel()
         if self.pump and self.pump != asyncio.current_task():
             self.pump.cancel()
             with suppress(asyncio.CancelledError):
@@ -516,6 +531,8 @@ class Bridge:
             await self.connect(self.project, backend_name=self.backend_name)
 
     async def home(self, mid=None, note=""):
+        if getattr(self.backend, "collaboration_mode", None) == "plan":
+            note = "Codex 计划模式 · /plan off 恢复开发" + ("\n" + note if note else "")
         if self.backend and not self.backend.dead and not self.run and not self.compacting:
             with suppress(Refused, OSError):
                 self.info = await self.backend.get_state()
@@ -527,6 +544,7 @@ class Bridge:
         run_state = (
             "压缩上下文中"
             if self.compacting
+            else "等待回答" if self.questions.waiting
             else (self.run.phase if self.run else "空闲")
         )
         ctx = self.current_context(self.run)
@@ -591,7 +609,11 @@ class Bridge:
         rows.append(
             [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")]
         )
+        rows.extend(self.home_actions())
         return await self.panel(text, rows, mid, blocks=blocks)
+
+    def home_actions(self):
+        return []
 
     async def current_quota(self, *, refresh=False):
         if (
@@ -1280,37 +1302,16 @@ class Bridge:
         raise Refused("不支持的操作。")
 
     async def update(self, u):
+        target = private_route(u, self.cfg.allowlist)
+        if not target:
+            return
+        cid, thread = target
+        if thread != (self.scope[2] if len(self.scope) == 3 else 0):
+            return
+        cb = u.get("callback_query")
+        msg = (cb or u)["message"]
         async with self.lock:
-            if not isinstance(u, dict):
-                return
-            cb = u.get("callback_query")
-            if cb is not None and (
-                not isinstance(cb, dict)
-                or not isinstance(cb.get("id"), str)
-                or not isinstance(cb.get("data"), str)
-            ):
-                return
-            msg = (cb or u).get("message")
-            if not isinstance(msg, dict):
-                return
-            author = (cb or msg).get("from")
-            chat = msg.get("chat")
-            if not isinstance(author, dict) or not isinstance(chat, dict):
-                return
-            text = msg["text"].strip() if isinstance(msg.get("text"), str) else ""
-            if (not cb and not text) or (cb and type(msg.get("message_id")) is not int):
-                return
-            uid = author.get("id")
-            cid = chat.get("id")
-            if (
-                type(uid) is not int
-                or type(cid) is not int
-                or uid not in self.cfg.allowlist
-                or cid != uid
-                or chat.get("type") != "private"
-                or author.get("is_bot")
-            ):
-                return
+            self.last_activity = time.monotonic()
             if (self.run or self.compacting) and cid != self.active_chat:
                 if cb:
                     await self.tg.call(
@@ -1350,7 +1351,12 @@ class Bridge:
                         show_alert=True,
                     )
                 await self.tg.call("answerCallbackQuery", callback_query_id=cb["id"])
+                if await self.questions.on_callback(b, msg["message_id"]):
+                    return
                 return await self.action(b, msg["message_id"])
+            text = msg["text"].strip()
+            if await self.questions.on_message(msg, text):
+                return
             cmd, cmd_arg = parse_command(text, self.bot_username)
             if cmd == "start":
                 commands = {
@@ -1361,12 +1367,21 @@ class Bridge:
                     "stop": "停止当前任务",
                     "release": "关闭当前会话，支持交接时释放给电脑",
                     "richcheck": "验证 Telegram 原生富消息",
+                    "tasks": "查看所有话题的任务和主机负载",
+                    "monitor": "常驻监控卡，off 关闭",
+                    "topics": "检查或开启私聊话题",
+                    "topic": "创建话题：/topic 名称",
+                    "projects": "选择项目或已发现的 Git 子项目",
+                    "worktree": "为独立任务新建 Git 工作树",
+                    "answer": "回答本话题的当前问题",
                 }
                 if {"pi", "codex"}.intersection(self.cfg.backends):
                     commands["compact"] = "压缩当前会话上下文（Pi、Codex）"
                 if set(self.cfg.backends) - {"claude"}:
                     commands["history"] = "找历史任务（不含 Claude）"
                     commands["last"] = "最近答复（不含 Claude）"
+                if "codex" in self.cfg.backends:
+                    commands["plan"] = "Codex 计划模式，on 开启，off 恢复开发"
                 if len(self.cfg.backends) > 1:
                     labels = " / ".join(backend_label(b) for b in self.cfg.backends)
                     commands["backend"] = f"切换执行引擎（{labels}）"
@@ -1381,103 +1396,124 @@ class Bridge:
                             for k, v in commands.items()
                         ],
                     )
-            if cmd in ("start", "menu", "cancel"):
-                self.input = None
-                return await self.home()
-            if cmd == "backend":
-                self.input = None
-                if cmd_arg:
-                    return await self.switch_backend(cmd_arg.strip().lower())
-                return await self.action(B("", "backends"), None)
-            if cmd in ("quota", "usage"):
-                self.input = None
-                return await self.quota_view()
-            if cmd == "context":
-                self.input = None
-                return await self.context_view()
-            if cmd == "compact":
-                self.input = None
-                return await self.start_compact(cmd_arg)
-            if cmd == "nodes":
-                self.input = None
-                return await self.action(B("", "nodes"), None)
-            if cmd == "richcheck":
-                try:
-                    verdict = (await self.tg.richcheck()).note
-                except TelegramError as e:
-                    verdict = f"自检未确认（Telegram {e.code}）；没有重发测试样本。"
-                return await self.tg.card(verdict)
-            if cmd in ("permissions", "grant"):
-                self.input = None
-                mode = {
-                    "pi": "沿用本机工具和扩展权限，项目目录不提供系统隔离。",
-                    "codex": (
-                        f"沙箱 {self.cfg.codex_sandbox}，审批策略 {self.cfg.codex_approval_policy}。"
-                        "桥接层拒绝需要交互批准的请求。"
-                    ),
-                    "agy": "已开启跳过权限确认。" if self.cfg.agy_skip_permissions else "未开启跳过权限确认。",
-                    "claude": f"当前权限模式为 {self.cfg.claude_permission_mode}。",
-                }[self._active_backend_name()]
+            return await self.command(cmd, cmd_arg, text)
+
+    async def command(self, cmd, cmd_arg, text):
+        if cmd == "plan":
+            if self._active_backend_name() != "codex":
+                raise Refused("计划模式仅用于 Codex，请先选择 Codex 会话。")
+            if self.run or self.compacting:
+                raise Refused("本话题仍在运行，结束后再切换计划模式。")
+            if cmd_arg not in ("on", "off"):
                 return await self.tg.card(
-                    f"当前为 {self._backend_label()} 原生权限模式。{mode}Telegram 不提供额外授权。"
+                    "发送 /plan on 使用 Codex 原生计划模式，可接收结构化提问；确认计划后发 /plan off 恢复开发。"
+                    "切换模式不会自动发送任务。"
                 )
-            if cmd == "stop":
-                if self.compacting and not self.run:
-                    return await self.abort_compact()
-                return await self.stop(self.run.id if self.run else None)
-            if cmd == "release":
-                return await self.action(B("", "release"), None)
-            if cmd == "last":
-                self.input = None
-                return await self.action(B("", "last"), None)
-            if cmd == "new":
-                return await self.action(B("", "projects"), None)
-            if cmd == "history":
-                self.input = None
-                return await self.history(cmd_arg)
-            if text.startswith(("继续：", "继续:")):
-                self.input = None
-                return await self.history(text[3:].strip())
-            if self.input:
-                op, key = self.input
-                self.input = None
-                if op == "search":
-                    return await self.history(text)
-                if op == "rename" and self.sid == key and self.backend:
-                    new_name = brief(text, 80)
-                    await self.backend.set_session_name(new_name)
-                    self.info = await self.backend.get_state()
-                    return await self.home(note="任务名已更新。")
-                if op == "steer" and self.run and self.run.id == key:
-                    await self.backend.steer(text)
-                    self.run.add_milestone(f"↪ 纠正方向：{brief(text, 60)}", important=True)
-                    self.run.nodes.append(f"纠正方向：{brief(text, 60)}")
-                    await self.maybe_refresh_run(self.run, force=True)
-                    return await self.tg.card(
-                        f"{self._backend_label()} 已接到纠正方向，将在下一个可介入的节点处理。"
-                    )
-                raise Refused("原输入已失效，不会投递到其他任务。")
-            if self.compacting:
-                raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
-            if self.run:
-                if self.run.stopping or len(self.queue) >= 5:
-                    raise Refused("任务正在停止或等待队列已满。")
-                self.queue.append(text)
-                await self.maybe_refresh_run(self.run)
+            await self.ensure()
+            if not self.backend.model:
+                raise Refused("请先在 /menu 选择一个 Codex 模型。")
+            self.backend.collaboration_mode = "plan" if cmd_arg == "on" else "default"
+            self.input = None
+            return await self.home(note="下轮使用原生计划模式。" if cmd_arg == "on" else "下轮恢复默认开发模式。")
+        if cmd in ("start", "menu", "cancel"):
+            self.input = None
+            return await self.home()
+        if cmd == "backend":
+            self.input = None
+            if cmd_arg:
+                return await self.switch_backend(cmd_arg.strip().lower())
+            return await self.action(B("", "backends"), None)
+        if cmd in ("quota", "usage"):
+            self.input = None
+            return await self.quota_view()
+        if cmd == "context":
+            self.input = None
+            return await self.context_view()
+        if cmd == "compact":
+            self.input = None
+            return await self.start_compact(cmd_arg)
+        if cmd == "nodes":
+            self.input = None
+            return await self.action(B("", "nodes"), None)
+        if cmd == "richcheck":
+            try:
+                verdict = (await self.tg.richcheck()).note
+            except TelegramError as e:
+                verdict = f"自检未确认（Telegram {e.code}）；没有重发测试样本。"
+            return await self.tg.card(verdict)
+        if cmd in ("permissions", "grant"):
+            self.input = None
+            mode = {
+                "pi": "沿用本机工具和扩展权限，项目目录不提供系统隔离。",
+                "codex": (
+                    f"沙箱 {self.cfg.codex_sandbox}，审批策略 {self.cfg.codex_approval_policy}。"
+                    "桥接层拒绝需要交互批准的请求。"
+                ),
+                "agy": "已开启跳过权限确认。" if self.cfg.agy_skip_permissions else "未开启跳过权限确认。",
+                "claude": f"当前权限模式为 {self.cfg.claude_permission_mode}。",
+            }[self._active_backend_name()]
+            return await self.tg.card(
+                f"当前为 {self._backend_label()} 原生权限模式。{mode}Telegram 不提供额外授权。"
+            )
+        if cmd == "stop":
+            if self.compacting and not self.run:
+                return await self.abort_compact()
+            return await self.stop(self.run.id if self.run else None)
+        if cmd == "release":
+            return await self.action(B("", "release"), None)
+        if cmd == "last":
+            self.input = None
+            return await self.action(B("", "last"), None)
+        if cmd == "new":
+            return await self.action(B("", "projects"), None)
+        if cmd == "history":
+            self.input = None
+            return await self.history(cmd_arg)
+        if text.startswith(("继续：", "继续:")):
+            self.input = None
+            return await self.history(text[3:].strip())
+        if self.input:
+            op, key = self.input
+            self.input = None
+            if op == "search":
+                return await self.history(text)
+            if op == "rename" and self.sid == key and self.backend:
+                new_name = brief(text, 80)
+                await self.backend.set_session_name(new_name)
+                self.info = await self.backend.get_state()
+                return await self.home(note="任务名已更新。")
+            if op == "steer" and self.run and self.run.id == key:
+                await self.backend.steer(text)
+                self.run.add_milestone(f"↪ 纠正方向：{brief(text, 60)}", important=True)
+                self.run.nodes.append(f"纠正方向：{brief(text, 60)}")
+                await self.maybe_refresh_run(self.run, force=True)
                 return await self.tg.card(
-                    f"排在当前任务之后：第 {len(self.queue)} 条。"
+                    f"{self._backend_label()} 已接到纠正方向，将在下一个可介入的节点处理。"
                 )
-            await self.start_job(text)
+            raise Refused("原输入已失效，不会投递到其他任务。")
+        if self.compacting:
+            raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
+        if self.run:
+            if self.run.stopping or len(self.queue) >= 5:
+                raise Refused("任务正在停止或等待队列已满。")
+            self.queue.append(text)
+            await self.maybe_refresh_run(self.run)
+            return await self.tg.card(
+                f"排在当前任务之后：第 {len(self.queue)} 条。"
+            )
+        await self.start_job(text)
 
     def _status_parts(self, r):
         now = time.monotonic()
         turn_text = f"第 {r.turns} 轮" if r.turns > 0 else "准备中"
         elapsed = duration(now - r.start)
         meta_parts = [self.project.name, turn_text, f"已用 {elapsed}"]
+        if getattr(self.backend, "collaboration_mode", None) == "plan":
+            meta_parts.append("计划模式")
         if self.queue:
             meta_parts.append(f"排队 {len(self.queue)} 条")
         meta = " · ".join(meta_parts)
-        phase = "正在停止" if r.stopping else r.phase
+        phase = "正在停止" if r.stopping else "等待回答" if self.questions.waiting else r.phase
         count = r.usage.get("totalTokens")
         usage = "未上报" if count is None else f"{compact_tokens(count)} tokens"
         stats_lines = [f"用量 {usage}"]
@@ -1616,7 +1652,10 @@ class Bridge:
                 self.ui.forget(r.card)
                 await self.retire(r.id, r.card, "delete")
             raise
-        if response.get("handled"):
+        if response.get("pending_id"):
+            r.pending_prompt = response["pending_id"]
+            r.prompt_deadline = time.monotonic() + 12
+        elif response.get("handled"):
             await self.finish("已处理（未启动模型）")
 
     async def stop(self, key):
@@ -1631,6 +1670,10 @@ class Bridge:
         r.add_milestone(f"■ 收到停止请求，等待 {self._backend_label()} 确认", key="stop")
         self.queue.clear()
         try:
+            # Pi may be waiting inside an extension. Native Codex/Claude abort
+            # revokes the question itself, so don't send an answer first.
+            if self.questions.waiting and self._active_backend_name() == "pi":
+                await self.questions.cancel()
             # Deliver the interruption before spending a network round trip on UI.
             await self.backend.abort()
         except (Refused, OSError):
@@ -1639,12 +1682,19 @@ class Bridge:
             raise
         finally:
             if self.run is r:
+                await self.questions.cancel()
                 with suppress(TelegramError):
                     await self.show_run(r)
 
     async def tool(self, e):
-        """取消无交互终端无法应答的第三方扩展对话框，避免子进程卡死。"""
-        if self.backend:
+        if not self.backend:
+            return
+        # Ordinary questions are separate from permission prompts.
+        normalize = getattr(self.backend, "user_question", None)
+        prompt = normalize(e) if normalize else None
+        if prompt:
+            await self.questions.offer(prompt)
+        else:
             await self.backend.handle_ui_request(e)
 
     def _sync_tool_progress(self, r):
@@ -1672,6 +1722,19 @@ class Bridge:
                         if self.run:
                             await self.finish("中断，待核实", False)
                         return
+                    if kind == "pi_prompt_reply":
+                        r = self.run
+                        if r and r.pending_prompt and r.pending_prompt == e.get("id"):
+                            r.pending_prompt = ""
+                            if not e.get("ok"):
+                                r.error = e["error"]
+                                await self.finish("失败", False)
+                            elif e.get("handled"):
+                                await self.finish("已处理（未启动模型）")
+                        continue
+                    if kind == "user_question":
+                        await self.questions.offer(e)
+                        continue
                     if kind == "extension_ui_request":
                         await self.tool(e)
                         continue
@@ -2083,6 +2146,7 @@ class Bridge:
         r = self.run
         if not r:
             return
+        await self.questions.cancel()
         self.db.end(r.id, status, cleanup="uncertain")
         self.ui.forget(r.card)
         if status != "已完成":
@@ -2161,7 +2225,8 @@ class Bridge:
                 await self.tg.send_blocks(blocks)
             except (TelegramError, ValueError):
                 self.queue.clear()
-                self.db.end(r.id, status + "，结果投递未确认", cleanup="uncertain")
+                status += "，结果投递未确认"
+                self.db.end(r.id, status, cleanup="uncertain")
                 await self.retire(r.id, r.card, "uncertain")
                 return
             self.db.end(r.id, status, cleanup="delete")
@@ -2169,6 +2234,8 @@ class Bridge:
         finally:
             if self.run is r:
                 self.run = None
+                self.last_activity = time.monotonic()
+                self.last_result = (status, r.title, int(self.last_activity - r.start), time.time())
         if self.queue:
             text = self.queue.popleft()
             try:
@@ -2194,13 +2261,26 @@ class Bridge:
             await self.retire(run, mid, mode)
         self.next_cleanup = time.monotonic() + 60
 
+    async def maintenance(self):
+        r = self.run
+        if r and r.pending_prompt:
+            if self.questions.waiting:
+                # Human time is governed by the question's own deadline.
+                r.prompt_deadline = time.monotonic() + 14
+            elif time.monotonic() >= r.prompt_deadline:
+                r.error = "Pi 未确认提问后的启动状态，不会重试。"
+                await self.finish("中断，待核实", False)
+                await self.release(False)
+        await self.questions.expire()
+        if time.monotonic() >= self.next_cleanup:
+            await self.sweep_process_cards()
+
     async def tick(self):
         while True:
             await asyncio.sleep(2)
             try:
                 async with self.lock:
-                    if time.monotonic() >= self.next_cleanup:
-                        await self.sweep_process_cards()
+                    await self.maintenance()
                     if self.compacting and self.compact_card:
                         with suppress(TelegramError):
                             await self.show_compact_card()
@@ -2247,6 +2327,7 @@ class Bridge:
             with suppress(asyncio.CancelledError):
                 await self.compact_task
         async with self.lock:
+            await self.questions.cancel()
             self.compacting = False
             if self.compact_card:
                 card = self.compact_card
@@ -2271,10 +2352,8 @@ class Bridge:
             await self.release(not interrupted and (not self.backend or not self.backend.dead))
 
     async def dispatch(self, update):
-        ident = update.get("update_id")
-        if type(ident) is not int or ident < self.db.get("offset", 0):
+        if not self.db.accept(update):
             return
-        self.db.set("offset", ident + 1)
         try:
             await self.update(update)
         except Refused as e:
@@ -2283,56 +2362,7 @@ class Bridge:
             await self.tg.card("操作未完成，请刷新并核实状态。")
 
     async def serve(self):
-        with self.db.lease("bridge-service"):
-            me = await self.tg.call("getMe")
-            self.bot_id = me["id"]
-            self.bot_username = me.get("username") or ""
-            self.scope = (self.bot_id, self.active_chat)
-            if me["id"] in self.cfg.allowlist:
-                raise Refused(
-                    "白名单中包含了 Bot 自己的 ID。请在配置里改成个人 Telegram 账号的数字 ID，不是 Token 冒号前的数字。"
-                )
-            if (await self.tg.call("getWebhookInfo")).get("url"):
-                raise Refused(
-                    "此 Bot 已有 webhook。为避免接管其他服务，未清除或替换它。"
-                )
-            log.info("已验证 Telegram Bot，准备接收消息。请私聊发送 /start，按 Ctrl+C 停止。")
-            for card in self.db.unresolved_cards():
-                with suppress(TelegramError):
-                    await self.tg.card(
-                        "服务已重启，旧审批失效。若此前已点过批准，请核实文件；不会重做。",
-                        mid=card,
-                    )
-                    self.db.untrack_card(card)
-            for _, mid, is_widget in self.db.recover():
-                if is_widget:
-                    self.tg.widgets.add(mid)
-                with suppress(TelegramError):
-                    await self.tg.card(
-                        "服务已重启：上次运行中断，待核实。没有自动重做。", mid=mid
-                    )
-            await self.sweep_process_cards()
-            self.timer = asyncio.create_task(self.tick())
-            delay = 1
-            try:
-                while True:
-                    try:
-                        batch = await self.tg.call(
-                            "getUpdates",
-                            offset=self.db.get("offset", 0),
-                            timeout=24,
-                            allowed_updates=["message", "callback_query"],
-                        )
-                        for u in batch:
-                            await self.dispatch(u)
-                        delay = 1
-                    except TelegramError as e:
-                        if e.code in (401, 409):
-                            raise Refused(
-                                "Bot 凭据无效或已有轮询进程/webhook；未改动现有配置。"
-                            ) from None
-                        log.warning("Telegram 暂不可用 (%s)", e.code)
-                        await asyncio.sleep(max(delay, min(e.retry, 60)))
-                        delay = min(30, delay * 2)
-            finally:
-                await self.shutdown()
+        # Keep the public entry point; only this hub owns the Bot API offset.
+        from .topics import TopicHub
+
+        await TopicHub(self).serve()

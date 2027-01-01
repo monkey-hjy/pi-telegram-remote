@@ -14,6 +14,106 @@ from .text import brief, clean
 log = logging.getLogger(__name__)
 
 
+def _valid_id(value, *, bits=31, minimum=1):
+    # Bot API Integer is signed 32-bit by default; private chat IDs use up to 52 bits.
+    return type(value) is int and minimum <= value < 2**bits
+
+
+def _valid_text(value, *, max_bytes=None):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        size = len(value.encode())
+    except UnicodeEncodeError:
+        return False
+    return max_bytes is None or size <= max_bytes
+
+
+def _private_chat_id(msg):
+    chat = msg.get("chat")
+    if (
+        not isinstance(chat, dict)
+        or chat.get("type") != "private"
+        or not _valid_id(chat.get("id"), bits=52)
+        or chat.get("is_direct_messages")
+        or "business_connection_id" in msg
+        or "direct_messages_topic" in msg
+    ):
+        return None
+    return chat["id"]
+
+
+def _message_thread(msg):
+    # An explicit ID is sufficient without is_topic_message. Zero is only an
+    # internal sentinel; contradictory or incomplete topic metadata is unsafe.
+    if "message_thread_id" not in msg:
+        return 0 if msg.get("is_topic_message", False) is False else None
+    thread = msg["message_thread_id"]
+    if not _valid_id(thread) or msg.get("is_topic_message", True) is not True:
+        return None
+    return thread
+
+
+def private_route(update, allowlist) -> tuple[int, int] | None:
+    """Return (chat, topic) for a private text or click; topic 0 is unthreaded."""
+    if not isinstance(update, dict) or not allowlist:
+        return None
+    if "callback_query" in update:
+        query = update["callback_query"]
+        if (
+            "message" in update
+            or not isinstance(query, dict)
+            or "inline_message_id" in query
+            or "game_short_name" in query
+            or not _valid_text(query.get("id"))
+            or not _valid_text(query.get("data"), max_bytes=64)
+        ):
+            return None
+        msg = query.get("message")
+        if not isinstance(msg, dict) or not _valid_id(msg.get("message_id")):
+            return None
+        author = query.get("from")  # The card itself is normally authored by the bot.
+    else:
+        msg = update.get("message")
+        if not isinstance(msg, dict) or not _valid_text(msg.get("text")):
+            return None
+        if "message_id" in msg and not _valid_id(msg["message_id"]):
+            return None
+        author = msg.get("from")
+
+    chat_id = _private_chat_id(msg)
+    if (
+        chat_id is None
+        or not isinstance(author, dict)
+        or type(author.get("id")) is not int
+        or author["id"] != chat_id
+        or author.get("is_bot", False) is not False
+        or not any(type(uid) is int and uid == chat_id for uid in allowlist)
+        or "sender_chat" in msg
+        or "sender_business_bot" in msg
+        or "via_bot" in msg
+    ):
+        return None
+    # InaccessibleMessage has date=0 and cannot establish the card's original topic.
+    if "date" in msg and (type(msg["date"]) is not int or msg["date"] <= 0):
+        return None
+    thread = _message_thread(msg)
+    if thread is None:
+        return None
+    # A reply's target message_id is not a topic ID. reply_to_message is in the
+    # same thread; never infer a missing route from it (or from external_reply).
+    if "reply_to_message" in msg:
+        reply = msg["reply_to_message"]
+        if not isinstance(reply, dict) or not _valid_id(reply.get("message_id")):
+            return None
+        if "chat" in reply and _private_chat_id(reply) != chat_id:
+            return None
+        if "message_thread_id" in reply or "is_topic_message" in reply:
+            if _message_thread(reply) != thread:
+                return None
+    return chat_id, thread
+
+
 def widget_data(text, progress=None):
     # Telegram constrains serialized state in UTF-8 bytes, including JSON escapes.
     while True:
@@ -68,11 +168,20 @@ class Telegram:
         if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
             raise ValueError("无效的 TELEGRAM_BOT_TOKEN 格式。")
         self.url = "https://api.telegram.org/bot" + token + "/"
+        self.bot_id = int(token.split(":", 1)[0])
+        self._init_view(owner)
+
+    def _init_view(self, owner):
         self.owner = owner
         self.widgets = set()
-        self.bot_id = int(token.split(":", 1)[0])
         self.simple = False
         self._warned_receipt = False
+
+    def for_topic(self, chat_id: int, thread_id: int = 0) -> "Telegram":
+        """Create independent presentation state over this client's transport."""
+        if not _valid_id(chat_id, bits=52) or not _valid_id(thread_id, minimum=0):
+            raise ValueError("无效的私聊或话题编号。")
+        return _TopicTelegram(self, chat_id, thread_id)
 
     def _post(self, method, payload):
         request = urllib.request.Request(
@@ -399,3 +508,60 @@ class Telegram:
                     await self.card("本次富消息自检已结束。", mid=mid)
                 except TelegramError:
                     pass
+
+
+# Bot API 10.5: not every send* method supports a private forum destination.
+_THREAD_SENDS = {
+    "sendMessage", "sendRichMessage", "sendMessageDraft", "sendRichMessageDraft",
+    "sendChatAction", "copyMessage", "copyMessages", "forwardMessage", "forwardMessages",
+    "sendPhoto", "sendLivePhoto", "sendAudio", "sendDocument", "sendVideo", "sendAnimation",
+    "sendVoice", "sendVideoNote", "sendWidget", "sendSharedWidget", "sendPaidMedia",
+    "sendMediaGroup", "sendLocation", "sendVenue", "sendContact", "sendPoll", "sendDice",
+    "sendSticker", "sendInvoice", "sendGame",
+}
+
+
+class _TopicTelegram(Telegram):
+    def __init__(self, transport, chat_id, thread_id):
+        # Do not stack bindings: a fresh plain-chat view must not inherit a topic.
+        self._transport = transport._transport if isinstance(transport, _TopicTelegram) else transport
+        self._destination = chat_id, thread_id
+        self._init_view(chat_id)
+
+    @property
+    def bot_id(self):
+        return self._transport.bot_id
+
+    @property
+    def thread_id(self):
+        return self._destination[1]
+
+    async def call(self, method, **body):
+        chat_id, thread_id = self._destination
+        for target in (body, body.get("scope"), body.get("reply_parameters")):
+            if isinstance(target, dict) and "chat_id" in target:
+                if type(target["chat_id"]) is not int or target["chat_id"] != chat_id:
+                    raise TelegramError(0, "拒绝跨私聊操作。")
+        if (
+            "inline_message_id" in body
+            or "business_connection_id" in body
+            or "direct_messages_topic_id" in body
+            or "ephemeral_message_parameters" in body
+        ):
+            raise TelegramError(0, "目标不是绑定的私聊。")
+        requested = body.pop("message_thread_id", thread_id)
+        if type(requested) is not int or requested != thread_id:
+            raise TelegramError(0, "拒绝跨话题操作。")
+
+        if method in _THREAD_SENDS:
+            body["chat_id"] = chat_id
+            if thread_id:
+                body["message_thread_id"] = thread_id
+        elif method.startswith(("editMessage", "deleteMessage")) or method in (
+            "pinChatMessage", "unpinChatMessage"
+        ):
+            # Existing messages are addressed by chat_id + message_id, not by topic.
+            body["chat_id"] = chat_id
+        elif method.lower().startswith(("send", "copy", "forward")):
+            raise TelegramError(0, "无法确认该发送方法支持绑定的话题。")
+        return await self._transport.call(method, **body)

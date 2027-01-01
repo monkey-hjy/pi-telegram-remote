@@ -1,0 +1,270 @@
+"""A single private topic, including its project choice and verified idle handoff."""
+
+import asyncio
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from . import workspaces
+from .bridge import Bridge
+from .config import Refused
+from .dashboard import TaskView
+from .telegram import TelegramError
+from .text import brief
+from .ui import Button as B, paginate
+
+
+class TopicSession(Bridge):
+    def __init__(self, hub, thread, cfg, state, tg, **factories):
+        super().__init__(cfg, state, tg, **factories)
+        self.hub = hub
+        self.base = cfg
+        self.thread = thread
+        self.scope = (self.bot_id, cfg.owner, thread)
+        self.bot_username = hub.username
+        self.selected_name = state.get("project")
+        self.selected = not thread and not self.selected_name
+        self._prepared = False
+        self._preserve = False
+        self.link = state.get("link")
+        self.last_result = state.get("last_result")
+
+    async def _projects(self):
+        extra = await asyncio.to_thread(workspaces.discover, self.base)
+        self.cfg = replace(self.base, projects={**extra, **self.base.projects})
+
+    async def prepare(self):
+        # Only re-scan a dynamically selected child on its first incoming update.
+        if self._prepared:
+            return
+        if self.selected_name:
+            if self.selected_name not in self.base.projects:
+                await self._projects()
+            project = self.cfg.projects.get(self.selected_name)
+            if project and self.db.get("project_root", str(project.root)) == str(project.root):
+                self.project = project
+                self.selected = True
+        self._prepared = True
+
+    async def connect(self, project, item=None, *, backend_name=None):
+        project = await asyncio.to_thread(workspaces.revalidate, self.base, project)
+        prior = self.backend
+        await super().connect(project, item, backend_name=backend_name)
+        self.selected_name, self.selected = project.name, True
+        self.db.set("project_root", str(project.root))
+        if prior is not self.backend:
+            self.last_result = None
+            self.db.set("last_result", None)
+        if self.thread:
+            # Until the process exits cleanly this session cannot be resumed.
+            self.link = {"state": "open", "backend": self.backend_name}
+            self.db.set("link", self.link)
+
+    async def release(self, clean_exit=True, *, keep_lease=False):
+        previous = self.backend
+        sid, file = self.sid, self.file
+        result = await super().release(clean_exit, keep_lease=keep_lease)
+        if self.thread and previous:
+            if self._preserve and result and file:
+                self.link = {
+                    "state": "saved", "backend": self.backend_name, "file": str(file),
+                    "sid": sid, "signature": self.db.release_signature(file),
+                    "mode": getattr(previous, "collaboration_mode", None),
+                }
+            elif not self._preserve and clean_exit:
+                self.link = None
+            # An interrupted, unsupported or unverified close stays blocked.
+            self.db.set("link", self.link)
+        return result
+
+    async def ensure(self):
+        if not self.selected:
+            raise Refused("本话题还未绑定可用项目。请用 /new 选项目或 /history 接续旧会话。")
+        if self.backend or not self.link:
+            return await super().ensure()
+        if self.link.get("state") != "saved" or self.link.get("backend") != self.backend_name:
+            raise Refused("上次会话未确认可恢复，不会另开任务。请核实 /history 或明确选择 /new。")
+        link = self.link
+        try:
+            saved = await self._verified_saved(
+                self.project, Path(link["file"]), link["backend"], link["sid"]
+            )
+            if (saved.signature != link["signature"] or saved.file != Path(link["file"])
+                    or not self.db.released(saved)):
+                raise Refused("会话已被接手或发生变化。")
+        except (OSError, KeyError, TypeError, ValueError):
+            raise Refused("原会话已变更或无法验证，不会新开任务。请重新核对 /history。") from None
+        await self.connect(self.project, saved)
+        if self.backend_name == "codex" and link.get("mode") in ("plan", "default"):
+            self.backend.collaboration_mode = link["mode"]
+
+    async def switch_backend(self, target_backend, mid=None):
+        if self.link and not self.backend:
+            raise Refused("仍有上次的会话记录，请先用 /release 解除绑定或通过 /new 选择新会话。")
+        return await super().switch_backend(target_backend, mid)
+
+    async def maintenance(self):
+        await super().maintenance()
+        idle = self.cfg.idle_release_minutes
+        if (not self.thread or not idle or not self.backend or self.backend.dead or not self.file
+                or not self._backend_caps().supports_handoff or self.run or self.queue
+                or self.compacting or self.input or self.deferred or self.questions.waiting
+                or time.monotonic() - self.last_activity < idle * 60):
+            return
+        self.last_activity = time.monotonic()
+        # Don't close a live session when it has no readable history yet.
+        await self._verified_saved(self.project, self.file, self.backend_name, self.sid)
+        self._preserve = True
+        try:
+            await self.release()
+        finally:
+            self._preserve = False
+
+    async def shutdown(self):
+        self._preserve = True
+        await super().shutdown()
+
+    async def finish(self, status, with_stats=True):
+        await super().finish(status, with_stats)
+        if self.last_result:
+            state, _, elapsed, updated = self.last_result
+            # Store no question, answer or prompt body for the overview.
+            self.db.set("last_result", [state, "", elapsed, updated])
+
+    def snapshot(self):
+        name = self.selected_name or (self.project.name if self.selected else "未绑定")
+        base = dict(thread_id=self.thread, project=name, backend=self._backend_label())
+        r = self.run
+        if r:
+            waiting = self.questions.waiting
+            status = "stopping" if r.stopping else "waiting" if waiting else "running"
+            elapsed = max(0, int(time.monotonic() - r.start))
+            return TaskView(**base, status=status, title=r.title, run_id=r.id,
+                            phase="等待回答" if waiting else r.phase, queued=len(self.queue),
+                            elapsed=elapsed, updated=time.time() - elapsed)
+        if self.compacting:
+            return TaskView(**base, status="compacting", phase=self.compact_phase,
+                            elapsed=max(0, int(time.monotonic() - self.compact_start)))
+        if self.link and not self.backend and self.link.get("state") != "saved":
+            return TaskView(**base, status="interrupted", phase="核对历史后再继续")
+        if self.last_result:
+            state, title, elapsed, updated = self.last_result
+            status = {"已完成": "done", "已处理（未启动模型）": "done",
+                      "已停止": "stopped", "失败": "failed"}.get(state, "interrupted")
+            if "投递未确认" in state:
+                status = "unsent"
+            return TaskView(**base, status=status, title=title, elapsed=elapsed, updated=updated)
+        return TaskView(**base, status="idle")
+
+    def home_actions(self):
+        return [[B("任务总览", "tasks"), B("常驻监控", "monitor"), B("话题设置", "topics")],
+                [B("选择子项目", "discover"), B("独立工作树", "trees")]]
+
+    async def home(self, mid=None, note=""):
+        if not self.selected:
+            return await self.panel(
+                "本话题还没有绑定可用的项目。先选项目或接续历史，之前的消息不会自动执行。",
+                [[B("选择项目", "projects"), B("历史任务", "history")], *self.home_actions()], mid,
+            )
+        if self.link and not self.backend:
+            note = ("会话已保存，下次使用前将重新验证。" if self.link.get("state") == "saved"
+                    else "原会话无法自动恢复，请核实 /history 或另选 /new。")
+        return await super().home(mid, note)
+
+    async def topics(self, mid=None):
+        me = await self.tg.call("getMe")
+        enabled = me.get("has_topics_enabled") is True
+        text = "私聊话题已开启。" if enabled else "私聊话题未开启。也可以在 BotFather 中开启。"
+        rows = []
+        if self.active_chat == self.hub.cfg.owner and not (
+            enabled and me.get("allows_users_to_create_topics") and me.get("has_topic_sidebar")
+        ):
+            text += "\n确认后将为整个 Bot 开启私聊话题、用户建话题和话题侧栏，不更改群权限。"
+            rows.append([B("确认开启私聊话题和侧栏", "enable_topics")])
+        text += "\n\n/topic 名称 新建话题\n/new 选择项目和引擎\n/projects 查找 Git 子项目\n/tasks 查看总览\n/monitor 开启常驻监控"
+        return await self.panel(text, [*rows, [B("控制台", "home")]], mid)
+
+    async def create_topic(self, name):
+        if not name or not name.isprintable() or len(name) > 128 or brief(name, 128) != name:
+            raise Refused("请发 /topic 名称，使用 1–128 个普通字符，名称中不要填写敏感内容。")
+        try:
+            result = await self.tg.call("createForumTopic", chat_id=self.active_chat, name=name)
+        except TelegramError as e:
+            if e.code == 400:
+                raise Refused("无法创建话题，请用 /topics 检查 Telegram 的话题设置与名称。") from None
+            raise Refused("创建话题结果未知，请先查看话题列表，不会自动重试。") from None
+        thread = result.get("message_thread_id") if isinstance(result, dict) else None
+        if type(thread) is not int or thread <= 0 or thread == self.thread:
+            raise Refused("未收到有效话题编号，请先核实 Telegram 中的话题列表。")
+        target = self.hub.session(self.active_chat, thread)
+        async with target.lock:
+            await target.home()
+
+    async def _tree_menu(self, page=0, mid=None):
+        if self.run or self.compacting:
+            raise Refused("请在新话题里创建工作树，或等本话题任务完成。")
+        choices, page, pages = paginate(list(self.cfg.projects.values()), page, 7)
+        rows = [[B(p.name, "tree_check", p)] for p in choices]
+        nav = []
+        if page:
+            nav.append(B("‹ 上一页", "trees_page", page - 1))
+        if page + 1 < pages:
+            nav.append(B("下一页 ›", "trees_page", page + 1))
+        return await self.panel("从哪个 Git 项目的 HEAD 创建独立工作树？",
+                                [*rows, nav, [B("取消", "home")]], mid)
+
+    async def action(self, b, mid):
+        if b.op in ("tasks", "monitor"):
+            return await self.hub.dashboard(self.active_chat).command(self.thread, b.op)
+        if b.op == "topics":
+            return await self.topics(mid)
+        if b.op == "enable_topics":
+            if self.active_chat != self.hub.cfg.owner:
+                raise Refused("仅 Bot 所有者可以修改设置。")
+            self.ui.forget(mid)
+            try:
+                ok = await self.tg.call("setMySettings", has_topics_enabled=True,
+                                        allows_users_to_create_topics=True, has_topic_sidebar=True)
+            except TelegramError:
+                raise Refused("无法确认设置，请用 /topics 刷新或在 BotFather 中核对。") from None
+            if ok is not True:
+                raise Refused("未确认话题设置，请用 /topics 刷新。")
+            return await self.topics(mid)
+        if b.op == "discover":
+            await self._projects()
+            return await super().action(B("", "projects"), mid)
+        if b.op == "trees":
+            await self._projects()
+            return await self._tree_menu(mid=mid)
+        if b.op == "trees_page":
+            return await self._tree_menu(b.arg, mid)
+        if b.op == "tree_check":
+            return await self.panel(
+                f"为 {b.arg.name} 从 HEAD 新建分支和工作树？不含未提交修改，不会自动合并或删除。",
+                [[B("确认新建工作树", "tree_create", b.arg), B("取消", "home")]], mid,
+            )
+        if b.op == "tree_create":
+            if self.run or self.compacting:
+                raise Refused("当前话题仍有任务，请在新话题中操作。")
+            self.ui.forget(mid)
+            project = await workspaces.create_worktree(self.base, b.arg)
+            self.cfg = replace(self.cfg, projects={**self.cfg.projects, project.name: project})
+            op = "pick_project" if len(self.cfg.backends) > 1 else "new"
+            return await super().action(B("", op, project.name), mid)
+        if b.op == "release" and self.link and not self.backend:
+            self.link = None
+            self.db.set("link", None)
+            self.epoch += 1
+            return await self.home(mid, "已解除话题记录，未改变原生会话交接状态。")
+        return await super().action(b, mid)
+
+    async def command(self, cmd, cmd_arg, text):
+        if cmd in ("projects", "worktree", "topics"):
+            self.input = None
+            op = {"projects": "discover", "worktree": "trees", "topics": "topics"}[cmd]
+            return await self.action(B("", op), None)
+        if cmd == "topic":
+            return await self.create_topic(cmd_arg)
+        if not self.selected and not cmd and not self.input and not text.startswith(("继续：", "继续:")):
+            return await self.home()
+        return await super().command(cmd, cmd_arg, text)

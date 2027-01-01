@@ -49,6 +49,7 @@ class Config:
     agy_skip_permissions: bool = False
     claude: str = "claude"
     claude_permission_mode: str = "default"
+    idle_release_minutes: int = 0
 
     @property
     def allowlist(self) -> tuple[int, ...]:
@@ -153,13 +154,13 @@ def _allowed_users(data):
     )
     ids = []
     if raw_owner is not None:
-        if type(raw_owner) is not int or not 0 <= raw_owner < 2**63:
+        if type(raw_owner) is not int or not 0 <= raw_owner < 2**52:
             raise Refused("owner_id 必须是正整数 Telegram 数字用户 ID。")
         if raw_owner > 0:
             ids.append(raw_owner)
     if raw_list is not None:
         if not isinstance(raw_list, list) or not all(
-            type(v) is int and 0 < v < 2**63 for v in raw_list
+            type(v) is int and 0 < v < 2**52 for v in raw_list
         ):
             raise Refused("allowed_user_ids 必须是正整数 Telegram 数字用户 ID 数组。")
         ids.extend(raw_list)
@@ -254,6 +255,9 @@ def load(path):
     if overlaps(state, codex_home) or overlaps(state, agy_home):
         raise Refused("状态目录不能与 Agent 目录重叠。")
     default_backend, backends = _backends(d, project_backends)
+    idle = d.get("idle_release_minutes", 0)
+    if type(idle) is not int or idle < 0:
+        raise Refused("idle_release_minutes 必须是非负整数，0 表示不自动释放。")
     return Config(
         owner,
         _binary(d, "pi", pi_section),
@@ -278,4 +282,5 @@ def load(path):
         agy_skip_permissions=agy_skip_perm,
         claude=_binary(d, "claude", claude_section),
         claude_permission_mode=claude_permission,
+        idle_release_minutes=idle,
     )

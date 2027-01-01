@@ -140,7 +140,10 @@ class RealPi(unittest.IsolatedAsyncioTestCase):
                         "--mode",
                         "json",
                         "--no-approve",
-                        "--no-tools",
+                        # Pi 1.6 persists the tool set with the desktop session.
+                        # Use its normal set here; the local fixture returns only
+                        # text on this first request. Never re-enable disabled
+                        # tools from the bridge when resuming a user's session.
                         "--no-extensions",
                         "--no-mcp",
                         "--no-skills",

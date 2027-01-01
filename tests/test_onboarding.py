@@ -23,7 +23,7 @@ from tests.support import save
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE_FLAGS = (
     "--input-format --output-format stream-json --verbose --include-partial-messages "
-    "--permission-mode --session-id"
+    "--permission-mode --permission-prompt-tool --session-id"
 )
 
 
@@ -120,6 +120,7 @@ skip_permissions = true
             "codex_approval_policy = false",
             'codex_sandbox = ""',
             "state_dir = 1",
+            f"owner_id = {2**52}",
             'claude_bin = "./bin/claude"',
             'pi = "hidden"',
             "backends = []",

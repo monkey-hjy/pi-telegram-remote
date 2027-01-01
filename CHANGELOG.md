@@ -1,5 +1,13 @@
 # 更新记录
 
+## 未发布 · 多话题并行
+
+- 一个轮询器管理多个私聊话题，隔离执行进程、对话、队列、交接和按钮。不设跨话题 Agent 总数上限。原私聊可继续使用。
+- 增加 `/topics`、`/topic`、`/projects`、`/worktree`、`/tasks` 和 `/monitor`；新增 `--include-workspaces` 和可选 `idle_release_minutes`。
+- Codex、Pi 和 Claude Code 支持部分原生结构化提问。增加 `/answer` 和 Codex `/plan on|off`，不放宽执行权限。Claude CLI 需支持 `--permission-prompt-tool stdio`。
+- 结果以原话题新消息投递；重启不自动重放。旧状态库使用增量表和分区键。systemd 模板改用 `KillMode=mixed` 供主进程先正常关闭 CLI。
+- 发布必须遵循[先推送 Git，再用已审核提交部署、重启和验收](docs/topic-replay.md)。
+
 ## 0.1.0 候选版本（尚未发布）
 
 ### 升级前请核对

@@ -51,6 +51,8 @@ IMPORTANT_EVENTS = {
 class Pi:
     def __init__(self):
         self.pending = {}
+        self._prompt = None
+        self._deferred_prompt = None
         self.events = asyncio.Queue(maxsize=1024)
         self.proc = None
         self.reader = None
@@ -121,6 +123,18 @@ class Pi:
                     continue
                 typ = r.get("type")
                 if typ == "response":
+                    if self._deferred_prompt and r.get("id") == self._deferred_prompt:
+                        # An extension asked before Pi acknowledged the prompt.
+                        # Only this original RPC can complete that admission.
+                        self._deferred_prompt = None
+                        data = r.get("data")
+                        await self.events.put({
+                            "type": "pi_prompt_reply", "id": r["id"],
+                            "ok": r.get("success") is True,
+                            "handled": isinstance(data, dict) and data.get("disposition") == "handled",
+                            "error": brief(r.get("error") or "Pi 未接受任务。", 180),
+                        })
+                        continue
                     f = self.pending.get(r.get("id"))
                     if f and not f.done():
                         if r.get("success"):
@@ -170,6 +184,14 @@ class Pi:
                             self.events.put_nowait(r)
                 elif typ in IMPORTANT_EVENTS:
                     r["_received"] = time.monotonic()
+                    if (typ == "extension_ui_request" and self._prompt
+                            and r.get("method") in ("select", "input", "editor", "confirm")):
+                        # before_agent_start may wait for our UI response before
+                        # returning from prompt. Let the topic lock go first.
+                        f = self.pending.get(self._prompt)
+                        if f and not f.done():
+                            self._deferred_prompt = self._prompt
+                            f.set_result({"disposition": "awaiting_ui", "pending_id": self._prompt})
                     await self.events.put(r)
         except (OSError, AttributeError):
             pass
@@ -196,12 +218,16 @@ class Pi:
         key = uuid.uuid4().hex
         f = asyncio.get_running_loop().create_future()
         self.pending[key] = f
+        if kind == "prompt":
+            self._prompt = key
         try:
             await self.send({"id": key, "type": kind, **args})
             return await asyncio.wait_for(f, timeout)
         except TimeoutError:
             raise Refused("Pi 请求超时；请核实状态，不自动重试。") from None
         finally:
+            if self._prompt == key:
+                self._prompt = None
             self.pending.pop(key, None)
 
     async def answer(self, key, ok, message):

@@ -8,7 +8,7 @@ import re
 import time
 from contextlib import suppress
 
-from .backend import CLAUDE_CAPABILITIES
+from .backend import CLAUDE_CAPABILITIES, QuestionRequests, question_text, tool_question
 from .config import Refused
 from .text import PublicSummaryFilter, brief
 
@@ -23,6 +23,15 @@ TOOL_NAMES = {
 USAGE_FIELDS = {
     "input_tokens": "input", "output_tokens": "output",
     "cache_read_input_tokens": "cacheRead", "cache_creation_input_tokens": "cacheWrite",
+}
+
+# Only the first-party tool on the current query can ask a question. Fail
+# closed on extra permission, safety-check, provenance or subagent fields.
+ASK_FIELDS = {
+    "subtype", "tool_name", "tool_use_id", "input", "permission_suggestions", "blocked_path",
+    "agent_id", "mcp_server", "auto_mode_unchecked", "title", "display_name", "description",
+    "decision_reason", "decision_reason_type", "default_to_no", "suppress_always_allow_rule",
+    "requires_user_interaction",
 }
 
 # Match a cancellation acknowledgement, never an unrelated error mentioning
@@ -44,6 +53,7 @@ class Claude:
         self.dead = False
         self._next_id = 1
         self._pending = {}
+        self._questions = QuestionRequests()
         self._models = []
         self._settings_supported = True
         self._active = False
@@ -85,6 +95,8 @@ class Claude:
             "--output-format", "stream-json",
             "--verbose", "--include-partial-messages",
             "--permission-mode", config.claude_permission_mode,
+            # Route dialogs to can_use_tool without changing native permissions.
+            "--permission-prompt-tool", "stdio",
         ]
         if sid:
             argv.extend(["--session-id", sid])
@@ -135,6 +147,66 @@ class Claude:
         self.proc.stdin.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
         await self.proc.stdin.drain()
 
+    def _question_event(self, msg):
+        rid, req = msg.get("request_id"), msg.get("request")
+        if not isinstance(rid, str) or not rid.strip() or not isinstance(req, dict):
+            return None
+        if msg.keys() - {"type", "request_id", "request", "session_id", "parent_tool_use_id", "uuid"}:
+            return None
+        if (req.keys() - ASK_FIELDS or req.get("subtype") != "can_use_tool" or req.get("tool_name") != "AskUserQuestion"
+                or msg.get("parent_tool_use_id") or req.get("agent_id") is not None or req.get("mcp_server") is not None
+                or req.get("blocked_path") is not None or req.get("permission_suggestions") not in (None, [])
+                or req.get("auto_mode_unchecked")
+                or req.get("decision_reason_type") not in (None, "other", "permissionPromptTool")):
+            return None
+        session, tool_id = msg.get("session_id", self.session_id), req.get("tool_use_id")
+        if not isinstance(tool_id, str) or not tool_id.strip():
+            return None
+        proc = self.proc
+
+        def active():
+            tool = self._tools.get(tool_id)
+            return (self.proc is proc and not self.dead and self._active and self._query_running and not self._aborting
+                    and self.session_id == session
+                    and (tool is None or (not tool["done"] and tool["event"]["toolName"] == "AskUserQuestion")))
+
+        data = req.get("input")
+        if (not active() or not isinstance(data, dict)
+                or data.keys() - {"questions", "metadata", "answers", "annotations"}
+                or data.get("answers", {}) != {} or data.get("annotations", {}) != {}):
+            return None
+        metadata = data.get("metadata", {})
+        if (not isinstance(metadata, dict) or metadata.keys() - {"source"}
+                or not question_text(metadata.get("source", ""), optional=True)):
+            return None
+        raw = data.get("questions")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+            return None
+        questions, keys = [], []
+        for q in raw:
+            if not isinstance(q, dict) or q.keys() - {"question", "header", "options", "multiSelect"}:
+                return None
+            question = tool_question(q, multiple=q.get("multiSelect", False), free_text=True)
+            if not question or not 2 <= len(question["options"]) <= 4 or question["text"] in keys:
+                return None
+            keys.append(question["text"])
+            questions.append(question)
+
+        async def reply(answers):
+            result = {"behavior": "deny", "message": "未提供有效回答。"}
+            if answers:
+                # Only this built-in, with its original questions and the user's
+                # answers. Never forward permission suggestions or arbitrary input.
+                result = {"behavior": "allow", "updatedInput": {
+                    "questions": raw,
+                    "answers": {key: ", ".join(values) for key, values in zip(keys, answers)},
+                }}
+            await self._send({"type": "control_response", "response": {
+                "subtype": "success", "request_id": rid, "response": result,
+            }})
+
+        return self._questions.event(rid, questions, reply, active, source=msg, item_id=tool_id)
+
     async def _read(self):
         try:
             while line := await self.proc.stdout.readline():
@@ -152,20 +224,31 @@ class Claude:
                                 "Claude：" + brief(response.get("error") or "控制请求失败", 180)
                             ))
                 elif msg.get("type") == "control_request":
-                    # There is no interactive terminal to answer native dialogs.
+                    rid = msg.get("request_id")
+                    if rid in self._questions:
+                        if self._questions.replayed(rid, msg):
+                            continue
+                    elif not self.events.full() and (event := self._question_event(msg)):
+                        self.events.put_nowait(event)
+                        continue
+                    # Keep the existing refusal for all other tools and controls.
                     await self._send({
                         "type": "control_response",
                         "response": {
-                            "subtype": "error", "request_id": msg.get("request_id"),
+                            "subtype": "error", "request_id": rid,
                             "error": "当前 Telegram 会话无法回答此交互请求。",
                         },
                     })
+                elif msg.get("type") == "control_cancel_request":
+                    if msg.get("session_id", self.session_id) == self.session_id:
+                        self._questions.revoke(msg.get("request_id"))
                 else:
                     self._event(msg)
         except Exception as exc:
             log.warning("Claude 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
+            self._questions.clear()
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(Refused("Claude 连接已断开。"))
@@ -178,10 +261,14 @@ class Claude:
     def _event(self, msg):
         kind = msg.get("type")
         if kind == "system" and msg.get("subtype") == "init":
+            if msg.get("session_id") and msg["session_id"] != self.session_id:
+                self._questions.clear()
             self.session_id = msg.get("session_id") or self.session_id
             self.model = msg.get("model") or self.model
         if not self._active or msg.get("parent_tool_use_id"):
             return
+        if kind == "error" or (kind == "assistant" and msg.get("error")):
+            self._questions.clear()
         if kind == "system":
             subtype = msg.get("subtype")
             task_id = msg.get("task_id")
@@ -276,7 +363,8 @@ class Claude:
                     tool = {
                         "toolCallId": tool_id,
                         "toolName": TOOL_NAMES.get(name, name),
-                        "args": block.get("input") or {},
+                        # Only the validated control request can expose a question.
+                        "args": {} if name == "AskUserQuestion" else block.get("input") or {},
                     }
                     self._tools[tool_id] = {"event": tool, "start": time.monotonic(), "done": False}
                     self.events.put_nowait({"type": "tool_execution_start", **tool})
@@ -284,6 +372,7 @@ class Claude:
             for block in (msg.get("message") or {}).get("content", []):
                 if not isinstance(block, dict) or block.get("type") != "tool_result":
                     continue
+                self._questions.revoke_item(block.get("tool_use_id"))
                 tool = self._tools.get(block.get("tool_use_id"))
                 if not tool or tool["done"]:
                     continue
@@ -294,6 +383,7 @@ class Claude:
                     "durationMs": (time.monotonic() - tool["start"]) * 1000,
                 })
         elif kind == "result":
+            self._questions.clear()  # Also applies to a query with background work left.
             errors = msg.get("errors") or msg.get("error") or []
             if not isinstance(errors, list):
                 errors = [errors]
@@ -530,6 +620,7 @@ class Claude:
         if not self._active:
             return
         self._aborting = True
+        self._questions.clear()
         try:
             for task_id in list(self._background_tasks):
                 await self._send_control("stop_task", {"task_id": task_id})
@@ -565,6 +656,7 @@ class Claude:
     async def start_turn(self, text):
         if self._active:
             raise Refused("Claude 仍在处理上一条消息。")
+        self._questions.clear()
         self._active = True
         self._aborting = False
         self._background_stopped = False
@@ -589,11 +681,14 @@ class Claude:
             await self._send({"type": "user", "message": {"role": "user", "content": text}})
         except BaseException:
             self._active = False
+            self._questions.clear()
             raise
         self._context_task = asyncio.create_task(self._poll_context())
         return {"handled": False}
 
     async def close(self):
+        self._active = False
+        self._questions.clear()
         if self._context_task:
             self._context_task.cancel()
             with suppress(asyncio.CancelledError):

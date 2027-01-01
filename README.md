@@ -2,9 +2,9 @@
 
 [English](README.en.md) · [配置示例](config.example.toml) · [修改与验收](docs/release-checks.md) · [安全说明](SECURITY.md) · [更新记录](CHANGELOG.md)
 
-从 Telegram 私聊操作本机或服务器上的编程助手。选一个项目，发送任务，查看工具进度和结果。Pi、Codex 和 Agy 还能在同一台主机上接续已保存的桌面会话。只需安装一个后端。
+在一个 Telegram Bot 的不同私聊话题里，同时运行多个项目的编程助手。切走后任务继续，过程卡原地更新，结果和问题发回各自的话题。也可只用普通私聊。Pi、Codex 和 Agy 还能在同一台主机上接续已保存的桌面会话。只需安装一个后端。
 
-**先用专用非 root 账号和可丢弃的项目试跑。** Agent 能执行系统账号和后端允许的操作。项目路径只设定工作目录，Telegram 端没有逐文件审批、回收站或撤销功能。同一服务的所有白名单用户共用项目、运行状态和会话，建议只填自己的 ID。
+**先用专用非 root 账号和可丢弃的项目试跑。** Agent 能执行系统账号和后端允许的操作。项目路径只设定工作目录，Telegram 端没有逐文件审批、回收站或撤销功能。话题和私聊分开路由，但白名单用户仍共享主机权限、可用项目和原生历史，建议只填自己的 ID。
 
 ## 从源码开始
 
@@ -49,12 +49,32 @@ python3.12 -m pi_remote --config config.toml run --prompt-token
 - Claude 的用量随事件增量更新，原生 `result` 到达时校准。上下文占用单独读回，无法取得时显示「未上报」。如果 CLI 报告后台任务，桥接层会等待后续回复。「本轮回复结束」只说明 CLI 已结束这一轮，仍应核对任务结果。临时改名只在当前会话有效。
 - Agy 可通过 `[agy].home` 指定数据目录。若桌面 CLI 不支持自定义目录，会拒绝相应的桌面操作并跳过依赖该目录的额度探测。模型及推理强度以实际读回值为准。
 
+## 用同一个 Bot 同时开发两个项目
+
+1. 在私聊发 `/start`，再发 `/topics`。默认不改 Telegram 设置。首位配置的用户可点「确认开启私聊话题和侧栏」；也可通过 BotFather 自行配置。开启会改变这个 Bot 的私聊界面，不用创建群或第二个 Bot。
+2. 发 `/topic 前端` 或使用客户端新建话题。进入该话题，发 `/new` 选择已配置项目与后端，或发 `/projects` 选择总目录中的 Git 子项目，再提交需求。新话题未绑定时不会自动执行首句。
+3. 发 `/topic 后端`，在新话题里选另一个项目和 Codex。**无需先停止或释放前一个话题。** 每个话题有独立的 CLI 进程、对话、队列、模型设置和控制按钮；服务不设 Agent 总数上限。主机资源、共享账号额度和 Telegram 的消息速率仍有限。
+4. 任意话题发 `/tasks`，看当前私聊全部话题的进度、等待回答、排队、耗时和最近结果。可翻页、刷新、打开原话题或二次确认停止指定轮次。`/stop` 和 `/release` 只影响所在话题。
+5. 在希望常驻的位置发 `/monitor`。Bot 尝试静默置顶一张卡，约每 20 秒原地刷新 CPU、1/5/15 分钟负载、可用/总内存、Swap、磁盘和任务概况。第一次 CPU 采样或系统缺少指标时显示不可用。每个私聊保留一个位置；换位置先 `/monitor off`。无置顶权限时仍可看卡。点击结果通知能回到原话题，声音与锁屏展示取决于手机设置。
+
+**工作目录。** `/projects` 只额外发现配置根目录下一级非隐藏的独立 Git 仓库和本工具登记的工作树；不是任意路径输入框。普通非 Git 项目用 `[[projects]]` 明确登记。同一物理目录不能同时交给两个话题写。如需在**同一仓库**并行，在新话题发 `/worktree`，选仓库、确认从 `HEAD` 建立独立分支与工作树。不带入未提交内容，不自动合并、删除或重试。用 `git worktree list` 在源仓库核对位置。工作树在 `state_dir` 的私有同级目录，不是系统沙箱。不要让父项目和子项目同时改同一文件。
+
+**空闲与重启。** `idle_release_minutes` 默认 `0`，不自动回收。设为正整数后，已绑定话题中满足交接条件的空闲进程可释放，下次使用先核对原生会话版本。重启不重做未完成、排队的消息或未回答的问题。未确认正常关闭、记录变化或该后端不支持恢复时，请核对 `/history` 或明确 `/new`。仅恢复话题设置不会启动模型。
+
+## 回答 Agent 的问题
+
+当 CLI 发出支持的**结构化问题**，原话题会收到新卡。按按钮单选/多选，允许文字的题可直接回复对应卡或发 `/answer 内容`。有多张待答卡时必须指明具体卡。`/cancel` 取消问答，`/stop` 请求停止整个任务。问答最长保留 30 分钟，原生撤销或期限更早则提前失效。普通新消息仍是排队任务，不会猜测它是不是答案。
+
+- Codex：支持 `item/tool/requestUserInput`。仅在计划模式提供该工具的版本，请在空闲 Codex 话题发 `/plan on`，再提需求；核对计划后发 `/plan off`，再明确下达开发指令。切换模式本身不提交任务，也不是文件权限控制。
+- Claude Code：`stream-json` + `--permission-prompt-tool stdio` 下的 `AskUserQuestion`。Pi：扩展的 `select`、`input`、`editor` 等普通对话框。
+- Agy 或助手在正文中写出的普通提问：在本话题正常回复，不属于结构化卡。问答不代替工具审批、不接收密码或授权凭据。原生 CLI 是否发出问题取决于具体版本、工具和模型。
+
 ## 手机常用操作
 
 | 目的 | 操作及注意事项 |
 | --- | --- |
 | 选项目和模型 | `/new` 新建任务，`/menu` 打开控制台。运行时选择的模型或强度预约到下一项任务，空闲时重新确认的选择优先。 |
-| 排队、插话和停止 | 忙时普通消息最多排队 5 条。需要中途调整时点「纠正方向」。`/stop` 清空等待队列并请求停止，以后端最终状态为准。已执行的修改仍然保留。 |
+| 排队、插话和停止 | 同一话题忙时普通消息最多排队 5 条，不影响其他话题。需要中途调整时点「纠正方向」。`/stop` 清空等待队列并请求停止，以后端最终状态为准。已执行的修改仍然保留。 |
 | 核查过程和结果 | `/nodes` 看节点，`/context` 看上下文，`/last` 读取受支持后端的最近公开答复。任务失败后不继续跑等待队列。 |
 | 看额度 | Codex 和 Agy 在后台更新额度，运行卡和报告可能使用缓存值。`/quota` 可主动请求刷新，缺少数据时不会推算。 |
 | 查找原会话 | `/history 关键词` 或「继续：关键词」按标题查找。核对项目、引擎和最近节点，再点「继续此任务」。 |
@@ -64,7 +84,7 @@ python3.12 -m pi_remote --config config.toml run --prompt-token
 
 ## 电脑和手机接续同一任务
 
-两端必须在同一主机使用相同的系统账号、配置、CLI 历史目录和 `state_dir`。桥接程序按项目持锁，直接运行的普通 CLI 不遵守这把锁。不要在两端同时写同一会话。
+两端必须在同一主机使用相同的系统账号、配置、CLI 历史目录和 `state_dir`。操作 `/projects` 发现的项目时，给 `sessions`、`desktop` 或 `handoff` 子命令附加 `--include-workspaces`，使用项目列表中含短标识的完整名称（加引号）。桥接程序按项目持锁，直接运行的普通 CLI 不遵守这把锁。不要在两端同时写同一会话。
 
 **新任务** 推荐从包装命令启动。下面以 Pi 和示例项目 `demo` 为例。先保存一轮对话，再正常退出，确认终端打印「已释放」。
 
@@ -91,7 +111,7 @@ python3.12 -m pi_remote handoff demo SESSION_ID --backend pi --confirm-closed
 
 ## Linux 上使用 systemd
 
-先用 Git 将已审核的提交检出到 `/opt/pi-telegram-remote`。准备专用账号 `piagent`，在该账号下配置 CLI 和项目目录。参照[服务模板](deploy/pi-telegram-remote.service.example)核对 `User`、`Group`、`HOME`、`PATH`、`WorkingDirectory` 和 `ExecStart`。下面假定 `/usr/bin/python3` 满足版本要求，在部署机的检出目录执行。首次安装时从示例创建独立配置，已有配置请保留并按上文检查。
+**禁止直接修改运行目录。** 先在开发检出完成回归并推送 Git，核对远端 SHA，再用干净检出切换、重启和验收，见[部署与回退](docs/topic-replay.md#发布和回滚必读)。首次部署用 Git 将已审核的提交检出到 `/opt/pi-telegram-remote`。准备专用账号 `piagent`，在该账号下配置 CLI 和项目目录。参照[服务模板](deploy/pi-telegram-remote.service.example)核对 `User`、`Group`、`HOME`、`PATH`、`WorkingDirectory` 和 `ExecStart`。下面假定 `/usr/bin/python3` 满足版本要求，在部署机的检出目录执行。首次安装时从示例创建独立配置，已有配置请保留并按上文检查。
 
 ```sh
 sudo install -d -o piagent -g piagent -m 0700 /etc/pi-telegram-remote
@@ -122,4 +142,4 @@ python3.12 scripts/benchmark.py
 
 默认测试不要求真实账号、Bot 或 CLI。真实 CLI 测试由 `PI_REMOTE_TEST_REAL_CLI=1` 单独开启。读取已登录 Agy 账号额度还需要 `PI_REMOTE_TEST_REAL_QUOTA=1`。详细命令、预期输出和发布前人工核对见[修改与验收](docs/release-checks.md)。
 
-[贡献指南](CONTRIBUTING.md) · [开源推进计划](开源推进计划.md) · [MIT 许可证](LICENSE)
+[多话题开发设计](docs/topic-development.md) · [回测与发布](docs/topic-replay.md) · [贡献指南](CONTRIBUTING.md) · [开源推进计划](开源推进计划.md) · [MIT 许可证](LICENSE)

@@ -2,7 +2,7 @@
 # Bot Token 从 @BotFather 获取。留空时读取 TELEGRAM_BOT_TOKEN 环境变量。
 bot_token = ""
 # 在数组中填入你本人的 Telegram 数字用户 ID（不加引号），请勿填写 Bot ID。
-# 空白名单会拒绝启动。多名用户共用项目、队列和会话，彼此没有隔离。
+# 空白名单会拒绝启动。话题和私聊分别路由，但所有白名单用户共享主机权限、项目和 CLI 历史。
 allowed_user_ids = []
 
 # 先选择一个已安装、已完成配置的 CLI：pi、codex、agy 或 claude。
@@ -13,6 +13,9 @@ backend = "pi"
 state_dir = "~/.local/state/pi-telegram-remote"
 # 开启后会向 Telegram 发送临时答复预览。关闭不影响最终答复或状态卡。
 live_preview = false
+# 按话题并行，不限制 Agent 总数。可选：空闲多少分钟后释放可安全恢复的会话进程。
+# 0 为关闭。普通私聊、正在运行、排队、等待输入或不支持交接的会话不会自动释放。
+idle_release_minutes = 0
 
 # 下方各 CLI 配置均可选。单独设置 bin 或 home 不会启用对应后端。
 # bin 可以是 PATH 中的命令名或绝对路径。extra_args 会原样传入，请勿放密钥。

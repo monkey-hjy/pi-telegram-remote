@@ -41,3 +41,11 @@ git diff --check
 3. 待任务、问答、队列全部空闲后再切换；由待升级 Bot 发起时，必须等本轮最终消息完成投递，交给独立部署进程。无法确认、已有新任务、远端漂移或超时就中止；不在发送答案前同步 `restart`。停服务后保留受限的状态库备份，切换到全新 Git 检出，按需重载 systemd 并启动，保持同一份外置配置和状态目录。
 4. 验证 MainPID/InvocationID 确实更新、进程 cwd 与 Git SHA 对应、`is-active`、本次启动日志有 Telegram 验证和轮询就绪、无冲突或重启循环，再做 `/start`、`/tasks`、原话题人工验收。仅创建重启任务不等于验证成功。
 5. 启动异常时停止候选、切回保留的旧检出与服务参数并复核就绪；若有新消息已消费，不得以回退旧 offset 的方式重放。先评估状态库兼容性，保留故障副本；不能自动重试结果未知的任务。
+
+## 本次开发回放记录（2027-01-02，Linux ARM64）
+
+- Python 3.12.3。隔离环境中用 `tests.test_topics`、`test_topic_transport`、`test_dashboard`、`test_agent_questions`、`test_claude_questions`、`test_questions`、`test_workspaces` 和 `test_poll` 共 99 项重复三轮，均通过。包含一个启动被阻塞、另五个话题仍能运行的场景，以及切换旧卡、拒绝误停新任务、关机重建后的版本复核。
+- 非 root、独立网络命名空间（只有回环）、临时 HOME、真实 CLI、模拟模型服务与模拟 Telegram：`PI_REMOTE_TEST_REAL_CLI=1 PI_REMOTE_TEST_REAL_QUOTA=0 python3 -B -m unittest discover -v`，302 项中 301 项通过，仅跳过已登录 Agy 的真实额度。不要把生产账号带入此测试。完整默认离线套件不运行这 15 项可选测试。
+- `tests.test_topic_native` 同时启动两个 Codex 0.180.0 进程。A 请求被门闩阻塞；B 用原生 Plan 的 `request_user_input` 询问导出格式，模拟按钮回答后验证模型端收到选项，B 先完成，再放行 A。断言两个 PID、原生会话、目录不同，结果只到各自原话题。另验证 Claude Code 2.1.358 的 `AskUserQuestion` 与 Pi 1.6.1 扩展的回答回到原生请求。Agy 1.6.7 覆盖配置与握手，不声称有原生问答卡。
+- 在旧版和改造版上均复现了 Pi 1.6 的测试会话保留 `--no-tools`，导致回环写入用例失败。改为用原生默认工具建立测试会话，不在恢复用户历史时开启被禁用的工具。Claude 有需要非 root 的原生工具用例，改用隔离的普通用户执行测试。Pi 首轮提问还复现了等待 `prompt` 与等待回答互相阻塞，修复后重跑通过。
+- 未在自动回放中调用线上模型、发送真实 Bot 消息或验证手机锁屏推送。线上轮询就绪、用户设备的呈现与通知是分开的验收项。

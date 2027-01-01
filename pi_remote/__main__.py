@@ -10,6 +10,7 @@ import subprocess
 import sys
 import uuid
 import warnings
+from dataclasses import replace
 
 from .agy import agy_data_args
 from .backend import backend_label
@@ -109,6 +110,7 @@ def doctor(cfg):
                 "--verbose",
                 "--include-partial-messages",
                 "--permission-mode",
+                "--permission-prompt-tool",
                 "--session-id",
             ),
         )
@@ -321,6 +323,10 @@ def main(argv=None):
     term.add_argument("session_id", nargs="?")
     for command in (ls, hand, term):
         command.add_argument(
+            "--include-workspaces", action="store_true",
+            help="同时查找 /projects 中的 Git 子项目和本工具登记的独立工作树",
+        )
+        command.add_argument(
             "--backend",
             choices=(*VALID_BACKENDS, *BACKEND_ALIASES),
             help="可交接 Pi、Codex、Agy 会话。Claude 暂不支持本地历史与交接。",
@@ -351,6 +357,10 @@ def main(argv=None):
         if args.cmd == "richcheck":
             return asyncio.run(check_rich(cfg, prompt_token=args.prompt_token))
         _check_session_backend(cfg, args.backend)
+        if args.include_workspaces:
+            from .workspaces import discover
+
+            cfg = replace(cfg, projects={**discover(cfg), **cfg.projects})
         if args.cmd == "sessions":
             items = _list_sessions(Catalog(), cfg, cfg.projects.values(), args.backend, args.query)
             for s in items:
