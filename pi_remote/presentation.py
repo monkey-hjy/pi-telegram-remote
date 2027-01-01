@@ -388,73 +388,39 @@ def home_blocks(
     project,
     name,
     run_state,
+    hint,
     model,
     thinking,
+    plan=False,
     ctx=None,
-    auto_compact=None,
     deferred=False,
     recent_nodes=(),
     note="",
     backend_label="Pi",
     quota=None,
 ):
-    """控制台主面板富消息（统一呼吸卡片风）。"""
-    state_badge = (
-        f"🟢 {run_state}"
-        if run_state == "空闲"
-        else f"🗜 {run_state}"
-        if "压缩" in run_state
-        else f"🔵 {short_target(run_state, 28)}"
-    )
-    blocks = [
-        heading(f"{clean(backend_label)} 控制台 · {project}", 4),
-        footer(f"{short_title(name, 26)} · {state_badge}"),
-        rich_para(
-            [
-                bold("模型 "),
-                code(model),
-                "\n",
-                bold("推理 "),
-                clean(thinking),
-                f" · 直接执行（{clean(backend_label)} 原生权限）",
-            ]
-        ),
-    ]
-    if ctx:
-        auto_tag = (
-            " · 自动压缩开"
-            if auto_compact is True
-            else " · 自动压缩关"
-            if auto_compact is False
-            else ""
-        )
-        blocks.append(
-            rich_para(
-                [
-                    bold("上下文 "),
-                    code(ctx["bar"]),
-                    clean(f" {ctx['compact_line']}{auto_tag}"),
-                ]
-            )
-        )
-    else:
-        blocks.append(footer("上下文：未连接或暂无用量（发消息后自动显示）"))
-
-    if isinstance(quota, dict) and quota.get("compact_line"):
-        blocks.append(
-            rich_para([bold("额度 "), clean(quota["compact_line"])])
-        )
-
-    node_lines = _milestone_lines(recent_nodes)
-    if node_lines:
-        blocks.append(divider())
-        blocks.append(
-            rich_para([bold("最近关键节点"), "\n", "\n".join(node_lines[-4:])])
-        )
+    """Keep the destination and the effect of the next message above usage details."""
+    state = short_target(run_state, 32)
+    if name:
+        state += f" · {short_title(name, 26)}"
+    blocks = [heading(f"{backend_label} 控制台 · {project}", 4), rich_para([bold(state)])]
     if note:
         blocks.append(blockquote([para(note)]))
+    blocks.append(para(hint))
+    mode = "计划模式 · /plan off 恢复开发" if plan else f"直接执行（{backend_label} 原生权限）"
+    if model:
+        level = f" · 推理 {thinking}" if thinking else ""
+        blocks.append(rich_para([bold("模型 "), code(model), clean(level)]))
+    blocks.append(footer(mode))
     if deferred:
-        blocks.append(footer("提示：有设置将在下个任务生效。"))
+        blocks.append(footer("已预约的设置将在下个任务生效。"))
+    if ctx:
+        blocks.append(rich_para([bold("上下文 "), code(ctx["bar"]), clean(f" {ctx['compact_line']}")]))
+    if quota and quota.get("compact_line"):
+        blocks.append(rich_para([bold("额度 "), clean(quota["compact_line"])]))
+    nodes = _milestone_lines(recent_nodes)
+    if nodes:
+        blocks.append(footer(f"最近：{short_title(nodes[-1], 64)}"))
     return blocks
 
 

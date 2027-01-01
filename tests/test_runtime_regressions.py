@@ -302,7 +302,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         keyboard = str(self.tg.messages[self.tg.counter]["reply_markup"])
         for label in ("历史任务", "最近答复", "释放给电脑", "压缩上下文"):
             self.assertNotIn(label, keyboard)
-        self.assertIn("关闭会话", keyboard)
+        self.assertNotIn("关闭会话", keyboard)
         await self.send("/history")
         self.assertIn("Claude 暂不支持", self.latest())
         self.bridge.catalog.list_async.assert_not_awaited()
@@ -314,6 +314,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Claude, "start", AsyncMock(return_value={"sessionId": "sample"})):
             await self.bridge.ensure()
             self.assertIsInstance(self.bridge.pi, Claude)
+            await self.send("/menu")
+            mid = self.tg.counter
+            await self.bridge.update(click(self.tg.button(mid, "更多操作"), mid))
+            keyboard = str(self.tg.messages[mid]["reply_markup"])
+            self.assertIn("关闭会话", keyboard)
+            for label in ("历史任务", "最近答复", "释放给电脑", "压缩上下文"):
+                self.assertNotIn(label, keyboard)
             await self.send("/release")
         self.assertIn("暂不支持桌面交接", self.latest())
         self.assertNotIn("可以回到电脑", self.latest())

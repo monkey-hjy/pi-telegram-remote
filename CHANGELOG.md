@@ -2,6 +2,8 @@
 
 ## 未发布 · 多话题并行
 
+- 简化 `/start` 和 `/menu`：按项目绑定、会话恢复、空闲、运行和待答状态提示下一步。常用入口保留在首页，管理入口收进「更多操作」，菜单关闭会话增加确认。命令和存储格式不变。若需回退菜单，按[发布和回滚](docs/topic-replay.md)切回保留的上一版检出，沿用当前状态库，不回退 offset；重新发 `/start` 更新命令菜单。
+
 - 一个轮询器管理多个私聊话题，隔离执行进程、对话、队列、交接和按钮。不设跨话题 Agent 总数上限。原私聊可继续使用。
 - 增加 `/topics`、`/topic`、`/projects`、`/worktree`、`/tasks` 和 `/monitor`；新增 `--include-workspaces` 和可选 `idle_release_minutes`。
 - Codex、Pi 和 Claude Code 支持部分原生结构化提问。增加 `/answer` 和 Codex `/plan on|off`，不放宽执行权限。Claude CLI 需支持 `--permission-prompt-tool stdio`。

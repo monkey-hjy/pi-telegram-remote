@@ -24,7 +24,7 @@ from .claude import Claude
 from .codex import Codex
 from .config import BACKEND_ALIASES, Refused
 from .questions import QuestionInbox
-from .rich import payload
+from .rich import payload, plain
 from .rpc import Pi
 from .sessions import Catalog, Saved, inspect, inspect_agy, inspect_codex, sig
 from .telegram import TelegramError, private_route
@@ -48,6 +48,7 @@ from .ui import Button as B
 from .ui import Panels, paginate
 
 log = logging.getLogger(__name__)
+QUEUE_LIMIT = 5
 
 # 只读探测类工具默认重要度较低（执行失败时会自动提升为重要节点）
 READONLY_TOOLS = {
@@ -530,90 +531,108 @@ class Bridge:
         if not self.backend:
             await self.connect(self.project, backend_name=self.backend_name)
 
+    def _home_status(self):
+        if self.compacting:
+            return "压缩上下文中", "压缩完成后才能发送新任务。"
+        if self.run:
+            if self.run.stopping:
+                return "正在停止", "请等停止结果确认后再发消息。"
+            if self.questions.waiting:
+                return "等待回答", "请点问题卡上的选项，或按提示回复该卡。普通消息不会作为答案。"
+            count = len(self.queue)
+            hint = "队列已满，请稍后再发。" if count >= QUEUE_LIMIT else "新消息会排在当前任务之后。"
+            return self.run.phase, f"已排队 {count}/{QUEUE_LIMIT} 条。{hint}\n/stop 请求停止并清空队列。"
+        if self.backend and self.backend.dead:
+            return "连接已断开", "请先用 /release 关闭会话，再核对历史记录。"
+        if self.backend:
+            return "空闲", "直接发消息继续对话。「新建任务」会另开会话。"
+        return "空闲", "直接发消息，会在当前项目打开新会话。"
+
+    def _project_choices(self, label):
+        row = [B(label, "projects")]
+        if self._backend_caps().supports_handoff:
+            row.append(B("历史任务", "history"))
+        elif len(self.cfg.backends) > 1:
+            row.append(B("其他引擎历史", "history"))
+        return row
+
+    def _model_choices(self):
+        prefix = "下个任务的" if self.run else ""
+        return [B(prefix + "模型", "models"), B(prefix + "推理强度", "levels")]
+
     async def home(self, mid=None, note=""):
-        if getattr(self.backend, "collaboration_mode", None) == "plan":
-            note = "Codex 计划模式 · /plan off 恢复开发" + ("\n" + note if note else "")
         if self.backend and not self.backend.dead and not self.run and not self.compacting:
             with suppress(Refused, OSError):
                 self.info = await self.backend.get_state()
             await self.refresh_stats()
-        quota = await self.current_quota(refresh=False)
-        label = self._backend_label()
-        model = model_label(model_key(self.info.get("model")))
-        name = brief(self.info.get("sessionName") or "新任务", 64)
-        run_state = (
-            "压缩上下文中"
-            if self.compacting
-            else "等待回答" if self.questions.waiting
-            else (self.run.phase if self.run else "空闲")
-        )
-        ctx = self.current_context(self.run)
-        auto_compact = self.info.get("autoCompactionEnabled")
-        recent = await self._session_nodes(4, key_only=True)
-        text = (
-            f"{label} 控制台 · {self.project.name}\n"
-            f"{short_title(name, 26)} · {run_state}\n"
-            f"模型：{model}\n"
-            f"推理：{self.info.get('thinkingLevel', '—')} · 直接执行（{label} 原生权限）"
-        )
-        if ctx:
-            text += f"\n上下文：{ctx['bar']} {ctx['compact_line']}"
-        else:
-            text += "\n上下文：未连接或暂无用量"
-        if quota and quota.get("compact_line"):
-            text += f"\n额度：{quota['compact_line']}"
-        if recent:
-            text += "\n\n最近关键节点：\n" + "\n".join(recent)
-        if self.deferred:
-            text += "\n有设置将在下个任务生效。"
-        if note:
-            text += "\n\n" + note
+        state, hint = self._home_status()
         blocks = presentation.home_blocks(
             project=self.project.name,
-            name=name,
-            run_state=run_state,
-            model=model,
-            thinking=self.info.get("thinkingLevel", "—"),
-            ctx=ctx,
-            auto_compact=auto_compact,
+            name=self.run.title if self.run else self.info.get("sessionName"),
+            run_state=state,
+            hint=hint,
+            model=model_label(model_key(self.info.get("model"))) if self.backend else "",
+            thinking=self.info.get("thinkingLevel"),
+            plan=getattr(self.backend, "collaboration_mode", None) == "plan",
+            ctx=self.current_context(self.run),
             deferred=bool(self.deferred),
-            recent_nodes=recent,
+            recent_nodes=await self._session_nodes(1, key_only=True),
             note=note,
-            backend_label=label,
-            quota=quota,
+            backend_label=self._backend_label(),
+            quota=await self.current_quota(refresh=False),
         )
-        caps = self._backend_caps()
-        second_row = [B("上下文用量", "context")]
-        if caps.supports_compact:
-            second_row.append(B("压缩上下文", "compact"))
-        elif caps.supports_account_quota:
-            second_row.append(B("账户额度", "quota"))
-        history_row = [B("会话节点", "nodes")]
-        if caps.supports_handoff or len(self.cfg.backends) > 1:
-            history_row.insert(0, B("历史任务" if caps.supports_handoff else "其他历史", "history"))
-        project_row = [B("新建任务", "projects")]
-        if caps.supports_session_name:
-            project_row.append(B("任务改名" if caps.supports_handoff else "临时改名", "rename"))
-        release_row = [B("释放给电脑" if caps.supports_handoff else "关闭会话", "release")]
-        if caps.supports_recent_answer:
-            release_row.insert(0, B("最近答复", "last"))
-        rows = [
-            [B("模型", "models"), B("推理强度", "levels")],
-            second_row,
-            history_row,
-            project_row,
-            release_row,
-        ]
-        if len(self.cfg.backends) > 1:
-            rows.append([B(f"引擎：{label}（切换）", "backends")])
-        rows.append(
-            [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")]
-        )
-        rows.extend(self.home_actions())
+        rows = []
+        if self.run:
+            row = [B("刷新进度", "home")]
+            if not self.run.stopping and not self.questions.waiting and self._backend_caps().supports_steer:
+                row.append(B("纠正方向", "steer", self.run.id))
+            rows.append(row)
+        elif not self.compacting:
+            rows.append(self._project_choices("新建任务"))
+        if not self.compacting and not (self.backend and self.backend.dead):
+            rows.append(self._model_choices())
+        rows.append([*self.home_actions(), B("更多操作", "more")])
+        text = "\n".join(plain(block) for block in blocks)
         return await self.panel(text, rows, mid, blocks=blocks)
 
     def home_actions(self):
         return []
+
+    def project_actions(self):
+        return []
+
+    def more_actions(self):
+        return []
+
+    async def more(self, mid):
+        caps = self._backend_caps()
+        usage = [B("上下文用量", "context")]
+        if caps.supports_account_quota:
+            usage.append(B("账户额度", "quota"))
+        rows = [usage]
+        if self.backend:
+            records = [B("会话节点", "nodes")]
+            if caps.supports_recent_answer:
+                records.append(B("最近答复", "last"))
+            rows.append(records)
+        idle = not self.run and not self.compacting
+        if idle:
+            settings = []
+            if len(self.cfg.backends) > 1:
+                settings.append(B(f"引擎：{caps.label}（切换）", "backends"))
+            if self.backend and caps.supports_session_name:
+                settings.append(B("任务改名" if caps.supports_handoff else "临时改名", "rename"))
+            if settings:
+                rows.append(settings)
+        rows.extend(self.more_actions())
+        display = [B("切换为富消息" if self.simple else "切换为简洁模式", "simple")]
+        if idle and self.backend:
+            display.append(B("释放给电脑" if caps.supports_handoff else "关闭会话", "release_check"))
+        rows.extend([display, [B("返回控制台", "home")]])
+        text = f"更多操作 · {self.project.name}\n当前引擎：{caps.label}。用 /permissions 查看执行权限。"
+        if not idle:
+            text += "\n任务结束后才能切换引擎或关闭会话。"
+        return await self.panel(text, rows, mid)
 
     async def current_quota(self, *, refresh=False):
         if (
@@ -731,13 +750,14 @@ class Bridge:
             compact_hint=compact_hint,
         )
         top_row = [B("刷新", "context")]
-        if caps.supports_compact:
+        if caps.supports_compact and not self.run and not self.compacting:
             top_row.insert(0, B("立即压缩上下文", "compact", style="primary"))
         if caps.supports_account_quota:
             top_row.append(B("账户额度", "quota"))
         rows = [top_row]
         if (
             caps.supports_auto_compaction_toggle
+            and not self.run and not self.compacting
             and self.backend
             and not self.backend.dead
             and isinstance(auto_compact, bool)
@@ -1106,6 +1126,8 @@ class Bridge:
         if op == "home":
             self.input = None
             return await self.home(mid)
+        if op == "more":
+            return await self.more(mid)
         if op == "backends":
             if len(self.cfg.backends) < 2:
                 return await self.home(mid)
@@ -1152,21 +1174,31 @@ class Bridge:
         if op == "resume":
             s = arg if isinstance(arg, Saved) else await self.saved(arg)
             await self.connect(s.project, s)
-            return await self.home(mid, "已在原会话继续，直接发下一句即可。")
+            return await self.home(mid, "已接续原会话。")
         if op == "projects":
+            if self.run or self.compacting:
+                raise Refused("请等当前任务结束后再新建任务。")
+            self.input = None
             page = int(arg) if type(arg) is int and arg >= 0 else 0
             names = list(self.cfg.projects.keys())
             opts, page, pages = paginate(names, page, 8)
             multi = len(self.cfg.backends) > 1
             start_idx = page * 8 + 1
             lines = [
-                "在哪个项目新建任务？"
-                + (f"　{page + 1}/{pages}" if pages > 1 else "")
+                ("新建任务 1/2 · 选择项目" if multi else "新建任务 · 选择项目")
+                + (f"　第 {page + 1}/{pages} 页" if pages > 1 else "")
             ]
+            if self.backend:
+                lines.append("新会话不会继承当前对话。若要继续，请返回控制台。")
+            elif not multi:
+                lines.append(f"点选项目后，用 {self._backend_label()} 打开新会话。")
             rows = []
+            # Repeat the list only when Telegram may truncate a long button label.
+            show_names = any(len(name) > 16 for name in opts)
             for offset, n in enumerate(opts):
                 idx = start_idx + offset
-                lines.append(f"{idx}. {n}")
+                if show_names:
+                    lines.append(f"{idx}. {n}")
                 rows.append(
                     [
                         B(
@@ -1183,7 +1215,8 @@ class Bridge:
                 nav.append(B("下一页 ›", "projects", page + 1))
             if nav:
                 rows.append(nav)
-            rows.append([B("返回", "home")])
+            rows.extend(self.project_actions())
+            rows.append([B("返回控制台", "home")])
             return await self.panel("\n".join(lines), rows, mid)
         if op == "pick_project":
             pname = str(arg or "")
@@ -1204,7 +1237,7 @@ class Bridge:
             ]
             rows.append([B("返回项目", "projects"), B("控制台", "home")])
             return await self.panel(
-                f"新建任务 · {pname}\n请选择要使用的服务：",
+                f"新建任务 2/2 · {pname}\n选择引擎后会打开新会话。",
                 rows,
                 mid,
             )
@@ -1243,6 +1276,17 @@ class Bridge:
             await self.ensure()
             self.input = ("rename", self.sid)
             return await self.panel("新任务名是什么？", [[B("取消", "home")]], mid)
+        if op == "release_check":
+            if self.run or self.compacting or not self.backend:
+                return await self.home(mid)
+            handoff = self._backend_caps().supports_handoff
+            detail = ("关闭后会核对保存记录，确认后才能在电脑接续。" if handoff
+                      else "当前引擎不支持从历史接续，关闭后将无法继续这段对话。")
+            return await self.panel(
+                f"关闭 {self.project.name} 的当前会话？\n{detail}",
+                [[B("取消", "more"), B("确认释放" if handoff else "确认关闭", "release", style="danger")]],
+                mid,
+            )
         if op == "release":
             self.input = None
             if not self.backend:
@@ -1359,26 +1403,26 @@ class Bridge:
                 return
             cmd, cmd_arg = parse_command(text, self.bot_username)
             if cmd == "start":
-                commands = {
-                    "menu": "打开控制台（含上下文用量）",
+                commands = {"menu": "查看当前项目、任务状态和操作", "new": "选择项目，打开新会话"}
+                if set(self.cfg.backends) - {"claude"}:
+                    commands["history"] = "查找并接续历史任务（不含 Claude）"
+                commands.update({
+                    "tasks": "查看所有话题的任务和主机负载",
+                    "stop": "请求停止当前任务并清空队列",
+                    "answer": "回答本话题的当前问题",
                     "context": "查看上下文用量与统计",
                     "nodes": "查看重要会话节点",
-                    "new": "新建任务",
-                    "stop": "停止当前任务",
                     "release": "关闭当前会话，支持交接时释放给电脑",
-                    "richcheck": "验证 Telegram 原生富消息",
-                    "tasks": "查看所有话题的任务和主机负载",
                     "monitor": "常驻监控卡，off 关闭",
                     "topics": "检查或开启私聊话题",
                     "topic": "创建话题：/topic 名称",
                     "projects": "选择项目或已发现的 Git 子项目",
                     "worktree": "为独立任务新建 Git 工作树",
-                    "answer": "回答本话题的当前问题",
-                }
+                    "richcheck": "验证 Telegram 原生富消息",
+                })
                 if {"pi", "codex"}.intersection(self.cfg.backends):
                     commands["compact"] = "压缩当前会话上下文（Pi、Codex）"
                 if set(self.cfg.backends) - {"claude"}:
-                    commands["history"] = "找历史任务（不含 Claude）"
                     commands["last"] = "最近答复（不含 Claude）"
                 if "codex" in self.cfg.backends:
                     commands["plan"] = "Codex 计划模式，on 开启，off 恢复开发"
@@ -1494,7 +1538,7 @@ class Bridge:
         if self.compacting:
             raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
         if self.run:
-            if self.run.stopping or len(self.queue) >= 5:
+            if self.run.stopping or len(self.queue) >= QUEUE_LIMIT:
                 raise Refused("任务正在停止或等待队列已满。")
             self.queue.append(text)
             await self.maybe_refresh_run(self.run)

@@ -622,6 +622,7 @@ if "--settings" in ARGS:
                 menu_visible = tg.visible(menu_card)
                 self.assertIn("Gemini 5h 剩 94%", menu_visible)
                 self.assertIn("3P 周 剩 2%", menu_visible)
+                await b.update(click(tg.button(menu_card, "更多操作"), menu_card))
                 self.assertIn("账户额度", str(tg.messages[menu_card]["reply_markup"]))
 
                 # 3. 执行一轮任务：运行卡与完成报告均以多行展示真实 Agy 额度与实时用量

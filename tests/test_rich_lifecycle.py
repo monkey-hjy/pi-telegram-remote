@@ -125,7 +125,9 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         mid = self.t.counter
         from tests.support import click
 
+        await self.b.update(click(self.t.button(mid, "更多操作"), mid))
         await self.b.update(click(self.t.button(mid, "简洁模式"), mid))
+        self.assertIn("直接发消息", self.t.messages[mid]["text"])
         await self.b.update(message("任务"))
         r = self.b.run
         self.assertIn("text", self.t.messages[r.card])

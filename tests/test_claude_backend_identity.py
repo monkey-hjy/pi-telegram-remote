@@ -56,6 +56,7 @@ class ClaudeBackendIdentity(unittest.IsolatedAsyncioTestCase):
                 mid = self.tg.counter
                 self.assertEqual(self.bridge._active_backend_name(), "claude")
                 self.assertIn("Claude 控制台", self.tg.visible(mid))
+                await self.tap(mid, "更多操作")
                 self.assertIn("引擎：Claude（切换）", self.buttons(mid))
                 await self.tap(mid, "引擎")
                 self.assertIn("✓ Claude", self.buttons(mid))
@@ -68,11 +69,13 @@ class ClaudeBackendIdentity(unittest.IsolatedAsyncioTestCase):
         with patch.object(claude, "close", AsyncMock(wraps=claude.close)) as close:
             await self.bridge.update(message("/menu"))
             mid = self.tg.counter
+            await self.tap(mid, "更多操作")
             await self.tap(mid, "引擎")
             await self.tap(mid, "Pi")
             close.assert_awaited_once()
         self.assertIsNone(self.bridge.backend)
         self.assertEqual(self.state.get("backend"), "pi")
+        await self.tap(mid, "更多操作")
         self.assertIn("引擎：Pi（切换）", self.buttons(mid))
         await self.bridge.ensure()
         self.assertEqual(self.bridge._active_backend_name(), "pi")

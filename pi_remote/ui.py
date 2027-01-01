@@ -69,7 +69,7 @@ class Panels:
             or epoch != item[1]
             or time.monotonic() >= item[2]
         ):
-            raise Refused("这张卡已失效，请重新打开控制台。")
+            raise Refused("这张卡已失效，请发 /menu 重新打开控制台。")
         return item[3]
 
 

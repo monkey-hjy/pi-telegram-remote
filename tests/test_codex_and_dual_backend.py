@@ -437,6 +437,7 @@ class CodexProtocolAndBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         # 5. 获取最近答复 (/last)
         await self.b.update(message("/menu"))
+        await self.tap(self.tg.counter, "更多操作")
         await self.tap(self.tg.counter, "最近答复")
         self.assertIn("已完成检查，全部通过。", self.tg.visible(self.tg.counter))
 

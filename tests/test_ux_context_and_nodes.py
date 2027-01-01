@@ -271,6 +271,8 @@ class MilestonesAndContextWorkflow(unittest.IsolatedAsyncioTestCase):
         menu_text = self.tg.visible(menu_mid)
         self.assertIn("42%", menu_text)
         self.assertIn("84k/200k", menu_text)
+        await self.tap(menu_mid, "更多操作")
+        await self.tap(menu_mid, "上下文用量")
         self.assertIn("压缩上下文", str(self.tg.messages[menu_mid]["reply_markup"]))
 
         # 打开 /context 面板并切换自动压缩

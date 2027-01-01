@@ -157,19 +157,36 @@ class TopicSession(Bridge):
         return TaskView(**base, status="idle")
 
     def home_actions(self):
-        return [[B("任务总览", "tasks"), B("常驻监控", "monitor"), B("话题设置", "topics")],
-                [B("选择子项目", "discover"), B("独立工作树", "trees")]]
+        return [B("任务总览", "tasks")]
+
+    def project_actions(self):
+        return [[B("查找子项目", "discover"), B("新建工作树", "trees")]]
+
+    def more_actions(self):
+        return [[B("话题设置", "topics"), B("开启常驻监控", "monitor")]]
 
     async def home(self, mid=None, note=""):
+        saved = False
         if not self.selected:
-            return await self.panel(
-                "本话题还没有绑定可用的项目。先选项目或接续历史，之前的消息不会自动执行。",
-                [[B("选择项目", "projects"), B("历史任务", "history")], *self.home_actions()], mid,
-            )
-        if self.link and not self.backend:
-            note = ("会话已保存，下次使用前将重新验证。" if self.link.get("state") == "saved"
-                    else "原会话无法自动恢复，请核实 /history 或另选 /new。")
-        return await super().home(mid, note)
+            text = "本话题还没有绑定可用的项目。\n先选择项目，再发送任务。之前的消息不会自动执行。"
+        elif self.link and not self.backend:
+            text = f"{self._backend_label()} 控制台 · {self.project.name}\n"
+            if self.link.get("state") == "saved" and self.link.get("backend") == self.backend_name:
+                saved = True
+                text += "会话已保存。发消息时先核对记录，验证通过后才会继续原会话。"
+                if self.link.get("mode") == "plan":
+                    text += "\n原会话为计划模式。"
+            else:
+                text += "原会话无法自动恢复。请核对历史任务，或明确新建任务。"
+        else:
+            return await super().home(mid, note)
+        if note:
+            text += "\n" + note
+        rows = [self._project_choices("选择项目" if not self.selected else "新建任务")]
+        if saved:
+            rows.append(self._model_choices())
+        rows.append([*self.home_actions(), B("话题设置", "topics")])
+        return await self.panel(text, rows, mid)
 
     async def topics(self, mid=None):
         me = await self.tg.call("getMe")

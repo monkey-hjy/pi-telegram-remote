@@ -82,6 +82,67 @@ class Topics(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session.backend, self.tg.visible(self.tg.counter))
         return session
 
+    def keyboard(self, mid):
+        return [[button["text"] for button in row]
+                for row in self.tg.messages[mid]["reply_markup"]["inline_keyboard"]]
+
+    async def test_home_navigation_keeps_one_card_and_confirms_release(self):
+        mid = await self.send(18, "not a prompt")
+        actor = self.hub.session(123, 18)
+
+        async def tap(label):
+            await self.send(18, click(self.tg.button(mid, label), mid))
+            self.assertEqual(self.tg.counter, mid)
+            self.assertEqual(self.tg.messages[mid]["message_thread_id"], 18)
+
+        self.assertEqual(self.keyboard(mid), [["选择项目", "历史任务"], ["任务总览", "话题设置"]])
+        await tap("选择项目")
+        self.assertIn(["查找子项目", "新建工作树"], self.keyboard(mid))
+        self.assertIsNone(actor.backend)
+        await tap("demo")
+        home = [["新建任务", "历史任务"], ["模型", "推理强度"], ["任务总览", "更多操作"]]
+        self.assertEqual(self.keyboard(mid), home)
+        self.assertIn("直接发消息", self.tg.visible(mid))
+        pi = actor.pi
+        self.assertFalse(any(k == "prompt" for k, _ in pi.calls))
+        await tap("更多操作")
+        await tap("释放给电脑")
+        stale = self.tg.button(mid, "确认释放")
+        await tap("取消")
+        await tap("返回控制台")
+        self.assertEqual(self.keyboard(mid), home)
+        await self.send(18, click(stale, mid))
+        self.assertIn("/menu", self.tg.calls[-1][1]["text"])
+        self.assertIs(actor.pi, pi)
+        await tap("更多操作")
+        await tap("释放给电脑")
+        await tap("确认释放")
+        self.assertIsNone(actor.backend)
+        self.assertIn("已释放", self.tg.visible(mid))
+
+    async def test_busy_menu_refreshes_queue_and_respects_question_card(self):
+        actor = await self.bind(19)
+        await self.send(19, "first")
+        mid = await self.send(19, "/menu")
+        self.assertIn("已排队 0/5", self.tg.visible(mid))
+        self.assertNotIn("新建任务", str(self.keyboard(mid)))
+        self.assertIn("下个任务的模型", str(self.keyboard(mid)))
+        await self.send(19, "second")
+        await self.send(19, click(self.tg.button(mid, "刷新进度"), mid))
+        self.assertIn("已排队 1/5", self.tg.visible(mid))
+        await self.send(19, click(self.tg.button(mid, "更多操作"), mid))
+        self.assertNotIn("释放给电脑", str(self.keyboard(mid)))
+        actor.pi.events.put_nowait({"type": "extension_ui_request", "id": "food", "method": "input",
+                                    "title": "请填写水果"})
+        await until(lambda: actor.questions.waiting)
+        await self.send(19, click(self.tg.button(mid, "返回控制台"), mid))
+        self.assertIn("问题卡", self.tg.visible(mid))
+        self.assertNotIn("纠正方向", str(self.keyboard(mid)))
+        self.assertTrue(actor.questions.waiting)
+        await self.send(19, "/answer apple")
+        self.assertFalse(actor.questions.waiting)
+        self.assertEqual(list(actor.queue), ["second"])
+
     async def test_unbound_topic_requires_selection_and_only_owner_enables_sidebar(self):
         self.hub = self.new_hub(replace(self.cfg, allowed_users=(123, 456)))
         first = await self.send(10, "first input should not run")
@@ -257,7 +318,11 @@ class Topics(unittest.IsolatedAsyncioTestCase):
             f.write("{}\n")
         self.hub = self.new_hub()
         self.assertEqual(set(self.db.known_topics(self.tg.bot_id, 123)), {31, 32, 33})
-        await self.send(31, "/menu")
+        saved = await self.send(31, "/menu")
+        self.assertIn("验证通过", self.tg.visible(saved))
+        blocked = await self.send(33, "/menu")
+        self.assertIn("无法自动恢复", self.tg.visible(blocked))
+        self.assertNotIn("直接发消息", self.tg.visible(blocked))
         resumed = self.hub.session(123, 31)
         self.assertIsNone(resumed.backend)
         await self.send(31, "new input")
@@ -344,7 +409,9 @@ class Topics(unittest.IsolatedAsyncioTestCase):
         self.hub = self.new_hub(cfg)
         a, b = await self.bind(110), await self.bind(220, "仓库1")
         self.assertNotEqual(a.backend.proc.pid, b.backend.proc.pid)
-        await self.send(220, "/plan on")
+        plan = await self.send(220, "/plan on")
+        self.assertIn("计划模式", self.tg.visible(plan))
+        self.assertNotIn("直接执行", self.tg.visible(plan))
         self.post(110, "start A")
         self.post(220, "start B")
         await until(lambda: a.questions.waiting and b.questions.waiting)
