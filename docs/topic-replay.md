@@ -72,3 +72,15 @@ python3 -B -m pi_remote.web_menu verify --config "$PI_REMOTE_CONFIG" --url "$MIN
 ```
 
 回退先在新检出运行 `python3 -B -m pi_remote.web_menu restore --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"` 恢复默认私聊菜单。确认空闲后停服，撤销本次建立的三个配置链接，运行 `nginx -t && systemctl reload nginx`，将服务工作目录切回保留的旧检出，执行 `systemctl daemon-reload` 和 `systemctl start pi-telegram-remote`，复核新启动周期和轮询。保留最新状态库及 offset，不用旧快照覆盖已消费消息。
+
+## 单一菜单入口
+
+仅适用于已配置并核实 Mini App 的私聊。停止服务、保留最新状态备份后，在已发布的独立检出执行。工具独占轮询锁，按配置中的白名单逐个核实私聊网页入口，只移除该私聊中本项目的命令列表和有明确消息编号的总览、监控卡。对存在其他来源命令的私聊拒绝清理。清理不会发送新消息。
+
+```sh
+python3 -B -m pi_remote.web_menu tidy --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"
+```
+
+重新启动并复核服务。原专用话题保留为非执行入口，避免误将旧回复提交给默认项目。Bot API 无法列举私聊历史，不能用连续编号猜测旧消息。未登记的历史卡和超过平台删除时限的消息可能保留。单一入口模式下，打开入口只保留最近一次确认的快捷卡，旧卡超过删除时限则可能留存。
+
+恢复时先停服，执行同一命令将 `tidy` 换成 `classic`，再重启。用户可用 `/start` 重新注册菜单并打开总览，用 `/monitor` 重建监控。已经删除的旧消息不可还原。不要回滚数据库消费位置。

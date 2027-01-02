@@ -111,7 +111,16 @@ class TopicHub:
             while queue:
                 thread, update, cmd, arg = queue.popleft()
                 try:
-                    if target == "center":
+                    if (target in ("center", None) or cmd in ("start", "menu")) and self.center(chat).single_entry:
+                        if "widget_query" in update:
+                            await self.tg.call("answerWidgetQuery", widget_query_id=update["widget_query"]["id"],
+                                               data="请从私聊菜单打开对话中心。")
+                        elif "callback_query" in update:
+                            await self.tg.call("answerCallbackQuery", callback_query_id=update["callback_query"]["id"],
+                                               text="旧面板已停用，请从私聊菜单打开对话中心。")
+                        else:
+                            await self.center(chat).launch(thread)
+                    elif target == "center":
                         center = self.center(chat)
                         if "widget_query" in update:
                             await center.click(thread, update["widget_query"], widget=True)

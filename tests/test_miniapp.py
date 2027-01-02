@@ -210,3 +210,69 @@ class MiniReplay(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Refused):
             await self.act("send", thread=self.t, guard=self.guard(), text="不会执行")
         self.assertIsNone(self.s.backend)
+
+    async def test_tidy_only_recorded_bot_cards_and_chat_menu(self):
+        from pi_remote.web_menu import tidy
+        from tests.support import message, until
+
+        tg = self.hub.tg
+        mock_call = tg.call
+        url = "https://example.org/"
+        commands = [{"command": "new"}, {"command": "menu"}]
+
+        async def menu(method, **body):
+            if method == "getChatMenuButton":
+                return {"type": "web_app", "text": "对话中心", "web_app": {"url": url}}
+            if method in ("getMyCommands", "deleteMyCommands"):
+                self.assertEqual(body["scope"], {"type": "chat", "chat_id": 123})
+                if method == "getMyCommands":
+                    return commands.copy()
+                commands.clear()
+                return True
+            return await mock_call(method, **body)
+
+        tg.call = menu
+        key = f"center:{tg.bot_id}:123"
+        other = f"center:{tg.bot_id}:456"
+        monitor = f"dashboard:monitor:{tg.bot_id}:123"
+        self.db.set(key, {"dedicated": 12, "mid": 54, "pinned": 54, "prompts": [55]})
+        self.db.set(other, {"mid": 56})
+        self.db.set(monitor, {"thread_id": 10, "message_id": 57})
+        self.assertEqual(await tidy(tg, 123, self.db, url), (2, 2, 0))
+        self.assertEqual(await tidy(tg, 123, self.db, url), (0, 0, 0))
+        self.assertEqual(self.db.get(other), {"mid": 56})
+        self.assertIsNone(self.db.get(monitor))
+        self.assertEqual(self.db.get(key)["prompts"], [55])
+        self.assertEqual(self.hub.center(123).dedicated, 12)
+        self.assertEqual(tg.calls, [
+            ("deleteMessage", {"chat_id": 123, "message_id": 54}),
+            ("deleteMessage", {"chat_id": 123, "message_id": 57}),
+        ])
+        for i, text in enumerate(("/start", "/menu", "/center", "/monitor", "/tasks", "/app"), 1):
+            self.hub.submit(dict(message(text), update_id=i))
+            await until(lambda: not self.hub.lanes)
+        self.assertEqual(len(tg.messages), 1)
+        self.assertIn("web_app", str(tg.messages[tg.counter]["reply_markup"]))
+        self.assertFalse(any(k in ("deleteForumTopic", "sendWidget", "setMyCommands", "pinChatMessage")
+                             for k, _ in tg.calls))
+        self.assertFalse(self.hub.center(456).single_entry)
+
+    async def test_tidy_refuses_other_menu_or_unknown_commands(self):
+        from pi_remote.web_menu import tidy
+        url = "https://example.org/"
+        tg = self.hub.tg
+        seen = []
+
+        async def menu(method, **body):
+            seen.append(method)
+            if method == "getChatMenuButton":
+                return {"type":"web_app", "text":"对话中心", "web_app":{"url":url}}
+            if method == "getMyCommands":
+                return [{"command": "unrelated"}]
+            raise AssertionError(method)
+
+        tg.call = menu
+        for target in (url, "https://other.example.org/"):
+            with self.assertRaises(Refused):
+                await tidy(tg, 123, self.db, target)
+        self.assertEqual(seen, ["getChatMenuButton", "getMyCommands", "getChatMenuButton"])

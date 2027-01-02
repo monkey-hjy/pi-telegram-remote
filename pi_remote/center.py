@@ -96,6 +96,31 @@ class Center:
         self.hub.db.set(self.key, self.saved)
 
     @property
+    def single_entry(self):
+        return bool(self.hub.web and self.saved.get("single_entry"))
+
+    async def launch(self, thread):
+        """A requested shortcut to the configured app, never a second control panel."""
+        async with self.lock:
+            menu = await self.tg(thread).call("getChatMenuButton", chat_id=self.chat)
+            app = menu.get("web_app") if isinstance(menu, dict) and menu.get("type") == "web_app" else None
+            if not isinstance(app, dict) or not str(app.get("url", "")).startswith("https://"):
+                raise Refused("网页菜单不可用，请核对私聊菜单设置。")
+            sent = await self.tg(thread).call(
+                "sendMessage", chat_id=self.chat, text="Pi Remote · 对话中心",
+                reply_markup={"inline_keyboard": [[{"text": "打开对话中心", "web_app": app}]]},
+            )
+            self.tg(thread)._check_receipt(sent, None)
+            if self.single_entry:
+                previous = self.saved.get("shortcut")
+                self.save(shortcut=sent["message_id"])
+                if _valid_id(previous) and previous != sent["message_id"]:
+                    try:
+                        await self.tg(thread).call("deleteMessage", message_id=previous)
+                    except TelegramError:
+                        pass  # The previous shortcut may have expired or been deleted.
+
+    @property
     def dedicated(self):
         return self.saved.get("dedicated", 0)
 
@@ -261,7 +286,8 @@ class Center:
 
     async def tick(self):
         if (
-            self.lock.locked()
+            self.single_entry
+            or self.lock.locked()
             or self.disabled
             or not self.saved.get("mid")
             or time.monotonic() < self.next_edit
@@ -276,6 +302,8 @@ class Center:
                 self.disabled = exc.code in (400, 403, 404)
 
     async def entry(self, thread, arg=""):
+        if self.single_entry:
+            return await self.launch(thread)
         async with self.lock:
             if arg == "setup":
                 return await self.setup(thread)

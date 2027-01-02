@@ -191,6 +191,11 @@ class TopicSession(Bridge):
         return [[B("话题设置", "topics"), B("开启常驻监控", "monitor")]]
 
     async def home(self, mid=None, note=""):
+        center = self.hub.center(self.active_chat)
+        if center.single_entry:
+            if note:
+                return await self.tg.card(note, mid=mid)
+            return await center.launch(self.thread)
         saved = False
         if not self.selected:
             text = "本话题还没有绑定可用的项目。\n先选择项目，再发送任务。之前的消息不会自动执行。"
@@ -313,18 +318,9 @@ class TopicSession(Bridge):
 
     async def command(self, cmd, cmd_arg, text):
         center = self.hub.center(self.active_chat)
-        if cmd == "app":
-            if self.hub.web:
-                menu = await self.tg.call("getChatMenuButton", chat_id=self.active_chat)
-                if isinstance(menu, dict) and menu.get("type") == "web_app":
-                    app = menu.get("web_app")
-                    if isinstance(app, dict) and str(app.get("url", "")).startswith("https://"):
-                        return await self.tg.call(
-                            "sendMessage", chat_id=self.active_chat, text="Pi Remote · 对话中心",
-                            reply_markup={"inline_keyboard": [[{"text": "打开对话中心", "web_app": app}]]},
-                        )
-            return await center.entry(self.thread)
-        if cmd == "start":
+        if cmd == "app" and self.hub.web:
+            return await center.launch(self.thread)
+        if cmd in ("start", "app"):
             return await center.entry(self.thread)
         if center.dedicated and self.thread in (0, center.dedicated) and cmd not in ("topics", "release"):
             return await center.entry(self.thread, "new" if cmd == "new" else "")
