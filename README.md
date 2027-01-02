@@ -1,5 +1,7 @@
 # pi-telegram-remote
 
+[原生工作区设计](docs/native-workspace.md) · [构建与开发](docs/native-development.md) · [测试、部署与回退](docs/native-acceptance.md)
+
 [English](README.en.md) · [配置示例](config.example.toml) · [修改与验收](docs/release-checks.md) · [安全说明](SECURITY.md) · [更新记录](CHANGELOG.md)
 
 在一个 Telegram Bot 的不同私聊话题里，同时运行多个项目的编程助手。切走后任务继续，过程卡原地更新，结果和问题发回各自的话题。也可只用普通私聊。Pi、Codex 和 Agy 还能在同一台主机上接续已保存的桌面会话。只需安装一个后端。

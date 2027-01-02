@@ -1,5 +1,7 @@
 # 贡献指南
 
+[原生工作区设计](docs/native-workspace.md) · [构建与开发](docs/native-development.md) · [测试、部署与回退](docs/native-acceptance.md)
+
 **禁止直接改运行目录。** 开发检出完成修改和回归，先推送 Git 并核对远端提交，再用干净检出部署、重启并验收。参见[维护约束](AGENTS.md)、[多话题开发设计](docs/topic-development.md)和[回放与发布流程](docs/topic-replay.md)。
 
 欢迎提交带有最小复现的修复。公开讨论使用示例项目和合成数据。涉及私人内容、凭据或敏感细节时，请先读[安全说明](SECURITY.md)。

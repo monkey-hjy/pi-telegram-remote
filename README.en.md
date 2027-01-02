@@ -1,5 +1,7 @@
 # pi-telegram-remote
 
+[Native UI specification](docs/native-workspace.md) · [Build and development](docs/native-development.md) · [Tests and rollback](docs/native-acceptance.md)
+
 [中文](README.md) · [Example configuration](config.example.toml) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 Run a coding agent on a Mac or Linux host and control it from a private Telegram chat. Start a task, watch tool progress, inspect the result, or continue a saved desktop session on the same host. One configured CLI is enough. The bot interface is primarily in Chinese.
