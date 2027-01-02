@@ -84,3 +84,15 @@ python3 -B -m pi_remote.web_menu tidy --config "$PI_REMOTE_CONFIG" --url "$MINIA
 重新启动并复核服务。原专用话题保留为非执行入口，避免误将旧回复提交给默认项目。Bot API 无法列举私聊历史，不能用连续编号猜测旧消息。未登记的历史卡和超过平台删除时限的消息可能保留。单一入口模式下，打开入口只保留最近一次确认的快捷卡，旧卡超过删除时限则可能留存。
 
 恢复时先停服，执行同一命令将 `tidy` 换成 `classic`，再重启。用户可用 `/start` 重新注册菜单并打开总览，用 `/monitor` 重建监控。已经删除的旧消息不可还原。不要回滚数据库消费位置。
+
+## 原生聊天切换
+
+使用独立检出运行 `python3.12 -B -m unittest -v tests.test_native_dialogs`。已安装 CLI 时可另行执行 `PI_REMOTE_TEST_REAL_CLI=1 PI_REMOTE_TEST_REAL_QUOTA=0 python3.12 -B -m unittest -v tests.test_native_media_cli tests.test_topic_native`，在临时 HOME 和本地模型回环核验图像输入、计划和问答。
+
+先核对当前私聊为本项目的网页按钮或已配置的原生命令。按上文 Git 发布流程确认无活动任务、停服并备份状态。在新检出用原配置运行下列命令后启动服务。原生模式保留五个菜单命令，其他手动命令可用。核对菜单回读、进程版本和新启动周期的轮询记录。所有白名单都启用原生模式后，原网页只提供切换提示。
+
+```sh
+python3 -B -m pi_remote.web_menu native --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"
+```
+
+回退时等待空闲并停服，在新检出将上面的 `native` 换为 `web`，恢复原 Mini App 菜单，再切换回保留的旧检出，重新启动并检查就绪。不要还原旧消费位置。只移除本程序已登记的旧快捷卡，不删除话题、用户输入或结果。

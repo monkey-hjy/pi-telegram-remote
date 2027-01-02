@@ -12,6 +12,7 @@ from pathlib import Path
 from . import workspaces
 from .backend import backend_label
 from .config import Refused
+from .dialogs import Dialogs
 from .dashboard import _STATUS, _pinned_label
 from .telegram import TelegramError, _private_chat_id, _valid_id, _valid_text
 from .text import brief, short_title
@@ -89,6 +90,7 @@ class Center:
         self.next_edit = 0
         self.disabled = False
         self.renew = 0
+        self.dialogs = Dialogs(self)
         self.installing = False
 
     def save(self, **changes):
@@ -96,8 +98,12 @@ class Center:
         self.hub.db.set(self.key, self.saved)
 
     @property
+    def native(self):
+        return self.saved.get("native_dialogs") is True
+
+    @property
     def single_entry(self):
-        return bool(self.hub.web and self.saved.get("single_entry"))
+        return bool(not self.native and self.hub.web and self.saved.get("single_entry"))
 
     async def launch(self, thread):
         """A requested shortcut to the configured app, never a second control panel."""
@@ -285,6 +291,11 @@ class Center:
         self.next_edit = time.monotonic() + 3
 
     async def tick(self):
+        if self.native:
+            if not self.lock.locked():
+                async with self.lock:
+                    await self.dialogs.tick()
+            return
         if (
             self.single_entry
             or self.lock.locked()
@@ -301,7 +312,10 @@ class Center:
                 self.next_edit = time.monotonic() + max(30, exc.retry)
                 self.disabled = exc.code in (400, 403, 404)
 
-    async def entry(self, thread, arg=""):
+    async def entry(self, thread, arg="", *, pending=None):
+        if self.native:
+            async with self.lock:
+                return await self.dialogs.open(thread, arg, pending)
         if self.single_entry:
             return await self.launch(thread)
         async with self.lock:
@@ -499,6 +513,12 @@ class Center:
             req = self.prompts.pop((thread, msg["reply_to_message"]["message_id"]), None)
             if not req or req[1] < time.monotonic():
                 raise Refused("名称输入已过期，未提交任务。请重新新建对话。")
+            if self.native:
+                if req[0][2] != self.saved.get("nav_mid") or not isinstance(msg.get("text"), str):
+                    raise Refused("请直接回复名称提示并填写文字。")
+                value = msg["text"].strip()
+                route = ("topics",) if value == "/cancel" else ("confirm", *req[0][:2], _title(value))
+                return await self.dialogs.display(thread, route)
             if msg["text"].strip() == "/cancel":
                 return await self.tg(thread).card("已取消。")
             await self.confirm(thread, *req[0][:2], msg["text"].strip())
@@ -596,6 +616,9 @@ class Center:
                     op, arg = ticket[3:]
             identity = (widget, query["id"])
             valid = bool(op) and identity not in self.seen
+            if self.native:
+                valid = (valid and op == "dialog" and mid == self.saved.get("nav_mid")
+                         and thread == self.saved.get("nav_thread"))
             if valid:
                 self.seen.append(identity)
                 if not widget and key in self.tickets:
@@ -609,6 +632,8 @@ class Center:
                 await self.tg(thread).call("answerCallbackQuery", callback_query_id=query["id"], text=text)
             if valid:
                 try:
+                    if self.native:
+                        return await self.dialogs.display(thread, arg)
                     await self.action(thread, op, arg)
                 except TelegramError as exc:
                     if exc.code in (400, 403, 404) and op in ("next", "prev", "select", "refresh"):

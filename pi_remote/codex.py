@@ -8,6 +8,7 @@ import os
 import time
 from pathlib import Path
 
+from .attachments import codex_parts
 from .backend import CODEX_CAPABILITIES, QuestionRequests, question_text, tool_question
 from .config import Config, Refused
 from .text import PublicSummaryFilter, brief
@@ -981,7 +982,7 @@ class Codex:
         self._turn_error = ""
         params: dict = {
             "threadId": self.thread_id,
-            "input": [{"type": "text", "text": text}],
+            "input": codex_parts(text),
         }
         if self.model:
             params["model"] = self.model
@@ -1020,7 +1021,7 @@ class Codex:
             {
                 "threadId": self.thread_id,
                 "expectedTurnId": self.active_turn_id,
-                "input": [{"type": "text", "text": text}],
+                "input": codex_parts(text),
             },
         )
 

@@ -7,6 +7,7 @@ from contextlib import suppress
 from dataclasses import replace
 
 from .center import Center, widget_owner
+from .attachments import media
 from .bridge import parse_command
 from .config import Refused
 from .dashboard import Dashboard
@@ -83,7 +84,10 @@ class TopicHub:
                 return
             chat, thread = route
             cb = update.get("callback_query")
-            cmd, arg = (None, "") if cb else parse_command(update["message"]["text"].strip(), self.username)
+            msg = update.get("message")
+            cmd, arg = (None, "") if cb or media(msg) else parse_command(msg["text"].strip(), self.username)
+            if (not cb and self.center(chat).native and cmd in ("start", "app", "new", "projects")):
+                cmd, arg = "center", "new" if cmd == "new" else ""
             target = thread
             if cmd in ("tasks", "monitor") or (cb and cb["data"].startswith("dash:")):
                 target = None
@@ -91,8 +95,15 @@ class TopicHub:
                     or (not cb and self.center(chat).is_reply(update["message"]))):
                 target = "center"
         # No CLI waits on the overview lane, and vice versa.
-        lane = (chat, target)
-        request = (thread, update, cmd, arg)
+        self._enqueue((chat, target), (thread, update, cmd, arg))
+
+    def first_task(self, session, text):
+        # The caller just bound a new topic under its lock, with explicit confirmation.
+        # Enter its FIFO before the first await. Never hold the navigation lock for a download.
+        route = (session.active_chat, session.thread)
+        self._enqueue(route, (session.thread, None, session, text))
+
+    def _enqueue(self, lane, request):
         if lane not in self.lanes:
             self.lanes[lane] = deque([request])
             self._spawn(self._drain(lane))
@@ -111,7 +122,18 @@ class TopicHub:
             while queue:
                 thread, update, cmd, arg = queue.popleft()
                 try:
-                    if (target in ("center", None) or cmd in ("start", "menu")) and self.center(chat).single_entry:
+                    if update is None:
+                        session = self.sessions.get((chat, thread))
+                        if (session is None or session is not cmd or not thread
+                                or session.thread == self.center(chat).dedicated):
+                            raise Refused("新话题已变化，首条任务未发送。")
+                        async with session.lock:
+                            if not session.selected or session.backend or session.run or session.link:
+                                raise Refused("话题已被使用，首条任务未自动重发。")
+                            if not session.timer:
+                                session.timer = asyncio.create_task(session.tick())
+                            await session.start_job(arg)
+                    elif (target in ("center", None) or cmd in ("start", "menu")) and self.center(chat).single_entry:
                         if "widget_query" in update:
                             await self.tg.call("answerWidgetQuery", widget_query_id=update["widget_query"]["id"],
                                                data="请从私聊菜单打开对话中心。")
@@ -143,7 +165,18 @@ class TopicHub:
                         if not session.timer:
                             session.timer = asyncio.create_task(session.tick())
                         await session.prepare()
-                        await session.update(update)
+                        album = []
+                        msg = update.get("message", {})
+                        group = msg.get("media_group_id")
+                        if media(msg) and isinstance(group, str) and group:
+                            # Only this topic lane waits for the remaining album updates.
+                            await asyncio.sleep(0.85)
+                            while queue:
+                                part = (queue[0][1] or {}).get("message", {})
+                                if not media(part) or part.get("media_group_id") != group:
+                                    break
+                                album.append(queue.popleft()[1]["message"])
+                        await session.update(update, album)
                 except TelegramError as exc:
                     # Unknown delivery is never repeated in another topic.
                     log.warning("话题消息投递未确认（%s）", exc.code)

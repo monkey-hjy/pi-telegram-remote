@@ -23,6 +23,11 @@ class Gateway:
     def __init__(self, app):
         self.app = app
         self.clients = set()
+        self.native_only = all((app.hub.db.get(f"center:{app.hub.tg.bot_id}:{uid}") or {}).get("native_dialogs")
+                               for uid in app.cfg.allowlist)
+        if self.native_only:
+            self.assets = {"/": (200, "text/plain", "对话已迁回 Telegram 私聊，请直接发送 /center。".encode())}
+            return
         self.assets = {url: (200, mime, Path(__file__).with_name(name).read_bytes())
                        for url, (name, mime) in TYPES.items()}
 
@@ -45,6 +50,8 @@ class Gateway:
             path = params[b"PATH_INFO"].decode("ascii")
             if method in (b"GET", b"HEAD") and not size:
                 return self.assets.get(path, self.response(404, {}))
+            if self.native_only:
+                return self.response(410, {"error": "请在 Telegram 私聊发送 /center。"})
             if (method != b"POST" or path != "/api" or not 0 < size <= 65536
                     or params.get(b"CONTENT_TYPE") != b"application/json"
                     or not params.get(b"HOST") or params.get(b"ORIGIN") != b"https://"+params[b"HOST"]):

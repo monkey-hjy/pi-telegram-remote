@@ -3,10 +3,13 @@ import json
 import logging
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 from typing import NamedTuple
 
+from .attachments import media
+from .config import Refused
 from .presentation import panel_blocks, probe_blocks
 from .rich import RichFormatError, batches, flat, payload, plain, rich_blocks, split_units
 from .text import brief, clean
@@ -75,7 +78,13 @@ def private_route(update, allowlist) -> tuple[int, int] | None:
         author = query.get("from")  # The card itself is normally authored by the bot.
     else:
         msg = update.get("message")
-        if not isinstance(msg, dict) or not _valid_text(msg.get("text")):
+        if not isinstance(msg, dict):
+            return None
+        if media(msg):
+            if ("text" in msg or ("photo" in msg and "document" in msg)
+                    or not _valid_id(msg.get("message_id"))):
+                return None
+        elif not _valid_text(msg.get("text")):
             return None
         if "message_id" in msg and not _valid_id(msg["message_id"]):
             return None
@@ -182,6 +191,39 @@ class Telegram:
         if not _valid_id(chat_id, bits=52) or not _valid_id(thread_id, minimum=0):
             raise ValueError("无效的私聊或话题编号。")
         return _TopicTelegram(self, chat_id, thread_id)
+
+    def _file_bytes(self, path, limit):
+        # Only Telegram's API host. Do not follow redirects or report the private URL.
+        client = HTTPSConnection("api.telegram.org", timeout=25)
+        try:
+            url = "/file" + urllib.parse.urlsplit(self.url).path + urllib.parse.quote(path, safe="/")
+            client.request("GET", url)
+            response = client.getresponse()
+            if response.status != 200 or (response.length is not None and response.length > limit):
+                raise Refused("Telegram 附件不可用或超过 20 MB。")
+            return response.read(limit + 1)
+        finally:
+            client.close()
+
+    async def download(self, item, limit):
+        try:
+            info = await self.call("getFile", file_id=item.file_id)
+            path = info.get("file_path") if isinstance(info, dict) else None
+            if (not isinstance(path, str) or not path.isprintable() or len(path) > 2048
+                    or any(part in ("", ".", "..") for part in path.split("/"))
+                    or info.get("file_unique_id") != item.unique):
+                raise Refused("Telegram 附件信息无法核实。")
+            size = info.get("file_size", item.size)
+            if type(size) is not int or not 0 <= size <= limit:
+                raise Refused("Telegram 单个文件不能超过 20 MB。")
+            async with asyncio.timeout(45):
+                data = await asyncio.to_thread(self._file_bytes, path, limit)
+            if (not data or len(data) > limit or (size and size != len(data))
+                    or (item.size and item.size != len(data))):
+                raise Refused("附件下载不完整或过大，未发给 Agent。")
+            return data
+        except (TelegramError, OSError, HTTPException, UnicodeError):
+            raise Refused("Telegram 附件下载失败。请确认文件不超过 20 MB 后重发。") from None
 
     def _post(self, method, payload):
         request = urllib.request.Request(
@@ -535,6 +577,9 @@ class _TopicTelegram(Telegram):
     @property
     def thread_id(self):
         return self._destination[1]
+
+    async def download(self, item, limit):
+        return await self._transport.download(item, limit)
 
     async def call(self, method, **body):
         chat_id, thread_id = self._destination

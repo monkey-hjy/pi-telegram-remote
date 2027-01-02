@@ -177,7 +177,7 @@ class TopicSession(Bridge):
 
     def home_actions(self):
         center = self.hub.center(self.active_chat)
-        url = center.link(center.dedicated)
+        url = center.link(center.dedicated) if not center.native else None
         if url:
             return [B("全部对话", "topic_url", url)]
         if self.hub.username:
@@ -316,12 +316,23 @@ class TopicSession(Bridge):
             return await self.home(mid, "已解除话题记录，未改变原生会话交接状态。")
         return await super().action(b, mid)
 
+    async def submit_task(self, text):
+        center = self.hub.center(self.active_chat)
+        if center.native:
+            if not self.selected or self.thread in (0, center.dedicated):
+                return await center.entry(self.thread, pending=text)
+            self.touched = time.time()
+            self.db.set("touched", self.touched)
+        return await super().submit_task(text)
+
     async def command(self, cmd, cmd_arg, text):
         center = self.hub.center(self.active_chat)
-        if cmd == "app" and self.hub.web:
+        if cmd == "app" and self.hub.web and not center.native:
             return await center.launch(self.thread)
         if cmd in ("start", "app"):
             return await center.entry(self.thread)
+        if center.native and not cmd and not self.input and not text.startswith(("继续：", "继续:")):
+            return await self.submit_task(text)
         if center.dedicated and self.thread in (0, center.dedicated) and cmd not in ("topics", "release"):
             return await center.entry(self.thread, "new" if cmd == "new" else "")
         if cmd == "title":

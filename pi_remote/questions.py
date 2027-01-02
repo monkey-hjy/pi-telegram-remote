@@ -346,6 +346,11 @@ class QuestionInbox:
             await self._answer(req, [req.current.options[action][0]])
         return True
 
+    def targets_card(self, msg):
+        reply = msg.get("reply_to_message", {})
+        mid = reply.get("message_id")
+        return bool(mid in self._cards or self._find(mid) or _marked(reply))
+
     async def on_message(self, msg, text) -> bool:
         if not isinstance(msg, dict) or not isinstance(text, str):
             return False

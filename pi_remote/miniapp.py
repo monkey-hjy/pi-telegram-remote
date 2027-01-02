@@ -79,6 +79,8 @@ class MiniApp:
 
     def authenticate(self, raw):
         chat, sig = principal(raw, self.key, self.cfg.allowlist)
+        if (self.hub.db.get(f"center:{self.hub.tg.bot_id}:{chat}") or {}).get("native_dialogs"):
+            raise Unauthorized
         now = time.monotonic()
         self.used = {k: v for k, v in self.used.items() if v > now}
         self.sessions = {k: v for k, v in self.sessions.items() if v["until"] > now}
@@ -251,19 +253,10 @@ class MiniApp:
             s.queue.append(QueuedText(user_text(data.get("text"))))
             return f"已排队，第 {len(s.queue)} 条。"
         require(op in ("cancel", "promote", "steer"))
-        if op != "cancel":
-            require(s._backend_caps().supports_steer and not s.questions.waiting and not r.pending_prompt,
-                    "当前不能补充，请先完成问答或等待回执。")
-        if op == "steer":
-            text = user_text(data.get("text"))
-        else:
-            index = next((i for i, q in enumerate(s.queue)
-                          if getattr(q, "ref", None) and q.ref == data.get("id")), None)
-            require(index is not None, "这条消息已不在队列。")
-            text = s.queue[index]
-            del s.queue[index]  # claim before dispatch, never replay an ambiguous steer
-            if op == "cancel":
-                return "已取消排队。"
+        if op != "steer":
+            return await s.take_queued(r.id, data.get("id"), op == "promote")
+        require(s.can_supplement(), "当前不能补充，请先完成问答或等待回执。")
+        text = user_text(data.get("text"))
         try:
             return await s.supplement(text)
         except (OSError, Refused, TelegramError):

@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import presentation
+from . import attachments, presentation
 from .agy import Agy
 from .backend import (
     AGY_CAPABILITIES,
@@ -67,6 +67,7 @@ BRIDGE_COMMANDS = {
     "app",
     "title",
     "timeline",
+    "queue",
     "menu",
     "cancel",
     "richcheck",
@@ -178,6 +179,8 @@ class Run:
     context_usage: dict | None = None
     usage_baseline: dict = field(default_factory=dict)
     quota: dict | None = None
+    inputs: attachments.Inputs = field(default_factory=attachments.Inputs, repr=False)
+    queue_card: int = 0
     pending_prompt: str = ""
     prompt_deadline: float = 0.0
 
@@ -225,8 +228,9 @@ class Run:
 
 class QueuedText(str):
     """Identity survives simultaneous identical pending inputs."""
-    def __new__(cls, text):
+    def __new__(cls, text, files=()):
         value = super().__new__(cls, text)
+        value.files = files or getattr(text, "files", ())
         value.ref = secrets.token_hex(12)
         return value
 
@@ -550,6 +554,8 @@ class Bridge:
             await self.connect(self.project, backend_name=self.backend_name)
 
     def _steer_label(self):
+        if hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+            return "补充本轮"
         return "补充指令" if self._active_backend_name() in ("agy", "claude") else "纠正方向"
 
     def _home_status(self):
@@ -1355,6 +1361,11 @@ class Bridge:
                 None,
             )
             return await self.tg.result(last or "这段会话还没有公开答复。", self.simple)
+        if op == "queue":
+            return await self.queue_panel()
+        if op in ("dequeue", "promote"):
+            note = await self.take_queued(*arg, op == "promote")
+            return await self.queue_panel(mid, note)
         if op == "timeline":
             if not self.run or self.run.id != arg:
                 raise Refused("该轮任务已结束，请发 /timeline 查看最近操作。")
@@ -1373,11 +1384,25 @@ class Bridge:
             self.old_steer = [*self.old_steer[-63:], prompt]
             self.db.set("steer_cards", self.old_steer)
             return prompt
+        if op == "stop" and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+            if not self.run or self.run.id != arg or self.run.stopping:
+                raise Refused("本轮已结束或正在停止。")
+            return await self.panel(
+                f"停止当前任务？将清空 {len(self.queue)} 条排队消息，已完成的操作不会撤销。",
+                [[B("继续运行", "keep_running", arg), B("确认停止", "confirm_stop", arg, "danger")]],
+            )
+        if op in ("confirm_stop", "keep_running"):
+            self.ui.forget(mid)
+            if not self.run or self.run.id != arg:
+                raise Refused("该轮任务已结束，不会影响后续任务。")
+            if op == "confirm_stop":
+                await self.stop(arg)
+            return await self.tg.card("已请求停止。" if op == "confirm_stop" else "已取消停止。", mid=mid)
         if op == "stop":
             return await self.stop(arg)
         raise Refused("不支持的操作。")
 
-    async def update(self, u):
+    async def update(self, u, album=()):
         target = private_route(u, self.cfg.allowlist)
         if not target:
             return
@@ -1430,6 +1455,8 @@ class Bridge:
                 if await self.questions.on_callback(b, msg["message_id"]):
                     return
                 return await self.action(b, msg["message_id"])
+            if attachments.media(msg):
+                return await self.media_message(msg, album)
             text = msg["text"].strip()
             reply = msg.get("reply_to_message", {})
             parent = reply.get("message_id")
@@ -1445,6 +1472,8 @@ class Bridge:
             if await self.questions.on_message(msg, text):
                 return
             cmd, cmd_arg = parse_command(text, self.bot_username)
+            if not cmd and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+                text = attachments.with_quote(msg, text)
             if cmd == "start":
                 commands = {"menu": "查看当前项目、任务状态和操作", "new": "选择项目，打开新会话"}
                 if set(self.cfg.backends) - {"claude"}:
@@ -1489,6 +1518,72 @@ class Bridge:
                         ],
                     )
             return await self.command(cmd, cmd_arg, text)
+
+    async def media_message(self, msg, album):
+        if not hasattr(self, "hub") or not self.hub.center(self.active_chat).native:
+            raise Refused("当前入口未启用附件接收。")
+        if any(self.questions.targets_card(part) for part in (msg, *album)):
+            raise Refused("问题卡只能使用原选项或文字作答，附件未提交。")
+        if self.input or self.compacting:
+            raise Refused("请先完成当前输入或压缩，附件未提交。")
+        parents = {part.get("reply_to_message", {}).get("message_id") for part in (msg, *album)}
+        parents.discard(None)
+        if len(parents) > 1:
+            raise Refused("附件的回复目标不一致，请分开发送。")
+        text, files = attachments.collect([msg, *album])
+        prompt = QueuedText(attachments.with_quote(msg, text), files)
+        reply = msg.get("reply_to_message", {})
+        parent = reply.get("message_id")
+        if parent in self.old_steer or str(reply.get("text", "")).startswith("补充本轮 ·"):
+            key = self.steer_prompts.pop(parent, None)
+            if not self.can_supplement() or self.run.id != key or not self.questions._own_card(reply):
+                raise Refused("本轮补充入口已失效，附件未发送。")
+            return await self.tg.card(await self.supplement(prompt))
+        if any(m.get("reply_to_message", {}).get("message_id") in self.old_steer for m in album):
+            raise Refused("附件的回复目标不一致，请重新选择。")
+        # Captions, including slash-prefixed ones, never enter the command parser.
+        return await self.submit_task(prompt)
+
+    def can_supplement(self):
+        return bool(self.run and not self.run.stopping and not self.run.pending_prompt
+                    and not self.questions.waiting and self._backend_caps().supports_steer)
+
+    async def queue_panel(self, mid=None, note=""):
+        lines = [f"后续任务 · {len(self.queue)}/{QUEUE_LIMIT}"]
+        rows = []
+        if note:
+            lines.append(note)
+        if self.run:
+            for i, item in enumerate(self.queue, 1):
+                lines.append(f"{i}. {brief(item, 110)}")
+                if isinstance(item, QueuedText):
+                    arg = (self.run.id, item.ref)
+                    buttons = [B(f"取消第 {i} 条", "dequeue", arg)]
+                    if self.can_supplement():
+                        buttons.insert(0, B(f"提前补充第 {i} 条", "promote", arg))
+                    rows.append(buttons)
+        if not self.queue:
+            lines.append("暂无排队消息。")
+        prior = self.run.queue_card if self.run else None
+        result = await self.panel("\n".join(lines), rows, mid or prior or None)
+        if self.run:
+            self.run.queue_card = result
+        return result
+
+    async def take_queued(self, run, ref, promote):
+        if not self.run or self.run.id != run or self.run.stopping:
+            raise Refused("本轮已结束或正在停止。")
+        if promote and not self.can_supplement():
+            raise Refused("请先完成问答或等待本轮回执。")
+        index = next((i for i, q in enumerate(self.queue)
+                      if isinstance(q, QueuedText) and q.ref == ref), None)
+        if index is None:
+            raise Refused("该消息已不在队列中。")
+        item = self.queue[index]
+        del self.queue[index]
+        if not promote:
+            return "已取消排队。"
+        return await self.supplement(item)
 
     async def timeline(self, page=0):
         if self.run:
@@ -1561,6 +1656,8 @@ class Bridge:
             return await self.tg.card(
                 f"当前为 {self._backend_label()} 原生权限模式。{mode}Telegram 不提供额外授权。"
             )
+        if cmd == "queue":
+            return await self.queue_panel()
         if cmd == "stop":
             if self.compacting and not self.run:
                 return await self.abort_compact()
@@ -1589,6 +1686,9 @@ class Bridge:
                 self.info = await self.backend.get_state()
                 return await self.home(note="任务名已更新。")
             raise Refused("原输入已失效，不会投递到其他任务。")
+        return await self.submit_task(text)
+
+    async def submit_task(self, text):
         if self.compacting:
             raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
         if self.run:
@@ -1596,6 +1696,8 @@ class Bridge:
                 raise Refused("任务正在停止或等待队列已满。")
             self.queue.append(QueuedText(text))
             await self.maybe_refresh_run(self.run)
+            if hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+                return await self.queue_panel(note="将在当前任务完成后依次处理。")
             return await self.tg.card(
                 f"排在当前任务之后：第 {len(self.queue)} 条。"
             )
@@ -1687,10 +1789,13 @@ class Bridge:
             if self._backend_caps().supports_steer and not self.questions.waiting:
                 run_btns.append(B(self._steer_label(), "steer", r.id))
             run_btns.append(B("停止", "stop", r.id, "danger"))
+        details = [B("计划与操作记录", "timeline", r.id)]
+        if self.queue and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+            details.append(B(f"排队 {len(self.queue)} 条", "queue"))
         return await self.ui.show(
             self.epoch,
             fallback,
-            [run_btns, [B("计划与操作记录", "timeline", r.id)]],
+            [run_btns, details],
             r.card or None,
             blocks=blocks,
         )
@@ -1707,13 +1812,15 @@ class Bridge:
 
     def remember(self, who, text, receipt=""):
         # Volatile only. Never copy question requests, replies or raw tool events.
-        if getattr(getattr(self, "hub", None), "web", None) and text:
+        if (getattr(getattr(self, "hub", None), "web", None) and text
+                and not self.hub.center(self.active_chat).native):
             self.transcript.append(dict(who=who, text=clean(text)[:24000],
                                         at=time.time(), receipt=brief(receipt, 90)))
 
     async def supplement(self, text):
+        prompt = await self.run.inputs.prepare(self, text)
         try:
-            receipt = await self.backend.steer(text)
+            receipt = await self.backend.steer(prompt)
         except (Refused, OSError):
             self.run.activity.supplement = "未确认，不重发"
             raise Refused("补充指令未确认，请核实原任务，不会自动重发。") from None
@@ -1754,11 +1861,16 @@ class Bridge:
             usage_baseline=base_tokens,
             quota=initial_quota,
         )
+        if getattr(text, "files", ()):
+            r.phase = f"接收 {len(text.files)} 个附件"
         r.card = await self.show_run(r)
         self.db.start(r.id, self.project.name, self.sid, r.card, scope=self.scope)
         self.run = r
         try:
-            response = await self.backend.start_turn(text)
+            prompt = await r.inputs.prepare(self, text)
+            if getattr(text, "files", ()):
+                r.phase = f"已接收 {len(text.files)} 个附件，等待 {self._backend_label()}"
+            response = await self.backend.start_turn(prompt)
         except OSError:
             await self.finish("中断，待核实", with_stats=False)
             await self.release(False)
@@ -1768,6 +1880,7 @@ class Bridge:
                 await self.finish("中断，待核实", with_stats=False)
                 await self.release(False)
             else:
+                r.inputs.close()
                 self.run = None
                 self.db.end(r.id, "未启动", cleanup="delete")
                 self.ui.forget(r.card)
@@ -2290,6 +2403,10 @@ class Bridge:
         if not r:
             return
         await self.questions.cancel()
+        if r.queue_card:
+            self.ui.forget(r.queue_card)
+            with suppress(TelegramError):
+                await self.tg.call("deleteMessage", chat_id=self.active_chat, message_id=r.queue_card)
         self.db.end(r.id, status, cleanup="uncertain")
         self.ui.forget(r.card)
         if status != "已完成":
@@ -2374,6 +2491,7 @@ class Bridge:
             await self.retire(r.id, r.card, "delete")
         finally:
             if self.run is r:
+                r.inputs.close()
                 self.remember("agent", r.answer or r.error or status, status)
                 self.run = None
                 self.last_activity = time.monotonic()
@@ -2491,6 +2609,7 @@ class Bridge:
             if interrupted:
                 r = self.run
                 self.queue.clear()
+                r.inputs.close()
                 self.run = None
                 self.db.end(r.id, "中断，待核实", cleanup="interrupt")
                 self.ui.forget(r.card)

@@ -6,6 +6,10 @@ Run a coding agent on a Mac or Linux host and control it from a private Telegram
 
 **Use a dedicated non-root account and a disposable project first.** The project path sets the working directory. The agent can perform actions allowed by its CLI and OS account. Conversations and queues are routed separately, but allowed users share host access, projects and native CLI history. Use one personal ID unless everyone is trusted with the same access.
 
+## Native Telegram conversations
+
+In native mode, use `/center` to browse engines, projects and the five most recently updated topics per page. Use `/new` to create a private topic, then send text, photos or documents directly to the bot. Unbound messages require explicit confirmation before submission. Use `/queue` to cancel a pending message or bring it into the active turn, and `/timeline` for progress. A selected quote or short excerpt can accompany same-topic replies. Files are temporary per turn, up to 20 MB each, 40 MB per group and 80 MB per turn. Actual vision and document support depend on the CLI and model. See the [deployment guide](docs/topic-replay.md) for switching and rollback.
+
 ## Telegram Mini App
 
 An optional authenticated HTTPS workspace opens from the private chat menu or `/app`. Pick an engine and project to browse the five most recently updated conversations or bind a new private topic. The WebView and Telegram share one poller, project leases, execution events, question inbox, bounded queue, steering and stop operations. Use the question card for answers. The WebView retains at most 80 filtered messages per topic in memory for this process, capped at 24,000 characters per message. Web inputs are not echoed into Telegram. Older Telegram messages stay in the original chat. See the [deployment and rollback guide](docs/topic-replay.md).

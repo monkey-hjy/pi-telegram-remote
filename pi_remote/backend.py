@@ -6,6 +6,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 
+from .attachments import image_parts
 from .config import Refused
 from .text import clean
 
@@ -321,14 +322,16 @@ class PiBackend:
     async def start_turn(self, text: str):
         self._questions.clear()
         self._turn_started = time.monotonic()
-        res = await self.raw.ask("prompt", message=text)
+        images = image_parts(text)
+        res = await self.raw.ask("prompt", message=str(text), **({"images": images} if images else {}))
         if isinstance(res, dict) and res.get("disposition") == "awaiting_ui":
             return {"pending_id": res["pending_id"]}
         handled = isinstance(res, dict) and res.get("disposition") == "handled"
         return {"handled": handled}
 
     async def steer(self, text: str):
-        await self.raw.ask("steer", message=text)
+        images = image_parts(text)
+        await self.raw.ask("steer", message=str(text), **({"images": images} if images else {}))
 
     async def abort(self):
         self._questions.clear()

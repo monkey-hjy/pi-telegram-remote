@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import suppress
 
+from .attachments import claude_parts
 from .backend import CLAUDE_CAPABILITIES, QuestionRequests, question_text, tool_question
 from .config import Refused
 from .text import PublicSummaryFilter, brief
@@ -654,7 +655,7 @@ class Claude:
             raise Refused("当前轮次已结束或仍在等待上条补充指令的回执。")
         self._steer_id = str(uuid.uuid4())
         await self._send({"type": "user", "uuid": self._steer_id,
-                          "message": {"role": "user", "content": text}})
+                          "message": {"role": "user", "content": claude_parts(text)}})
         return "已提交，等待 Claude 回执"
 
     async def abort(self):
@@ -719,7 +720,7 @@ class Claude:
         self._stream_message_id = None
         self.events.put_nowait({"type": "turn_start"})
         try:
-            await self._send({"type": "user", "message": {"role": "user", "content": text}})
+            await self._send({"type": "user", "message": {"role": "user", "content": claude_parts(text)}})
         except BaseException:
             self._active = False
             self._questions.clear()

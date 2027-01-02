@@ -24,6 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = pty = termios = None  # type: ignore[assignment]
 
+from .attachments import image_parts
 from .backend import AGY_CAPABILITIES, QuestionRequests
 from .agy_forms import parse_form
 from .config import Refused
@@ -620,7 +621,7 @@ class Agy:
         )
         self.reader = asyncio.create_task(self._read())
         try:
-            await self.rpc(
+            hello = await self.rpc(
                 "initialize",
                 {
                     "protocolVersion": 1,
@@ -628,6 +629,9 @@ class Agy:
                 },
                 timeout=15,
             )
+            caps = hello.get("agentCapabilities") if isinstance(hello, dict) else None
+            prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else None
+            self.image_input = isinstance(prompt_caps, dict) and prompt_caps.get("image") is True
             base_params = {
                 "cwd": str(project.root),
                 "mcpServers": [],
@@ -1269,7 +1273,7 @@ class Agy:
         self._tool_started_ms.clear()
         self._summary_filter.reset()
         self.message_count += 1
-        self._history_messages.append({"role": "user", "content": [{"type": "text", "text": text}]})
+        self._history_messages.append({"role": "user", "content": [{"type": "text", "text": str(text)}]})
         self._enqueue({"type": "turn_start", "_received": time.monotonic()})
         self._prompt_task = asyncio.create_task(self._run_prompt(text))
         return {"handled": False}
@@ -1297,6 +1301,10 @@ class Agy:
         self._last_stats["tokens"] = {**tot, "total": tot["totalTokens"]}
         self._enqueue({"type": "usage_updated", "total": tot})
 
+    def _prompt_parts(self, text):
+        images = image_parts(text) if getattr(self, "image_input", False) else []
+        return [{"type": "text", "text": str(text)}, *images]
+
     async def _run_prompt(self, text: str):
         err_msg = ""
         stop_reason = None
@@ -1306,7 +1314,7 @@ class Agy:
                 "session/prompt",
                 {
                     "sessionId": self.session_id,
-                    "prompt": [{"type": "text", "text": text}],
+                    "prompt": self._prompt_parts(text),
                 },
                 timeout=3600,
             )
@@ -1401,7 +1409,7 @@ class Agy:
         try:
             await self._send({"jsonrpc": "2.0", "id": rid, "method": "session/prompt",
                               "params": {"sessionId": self.session_id,
-                                         "prompt": [{"type": "text", "text": text}]}})
+                                         "prompt": self._prompt_parts(text)}})
         except (Refused, OSError):
             if not future.done():
                 future.set_exception(Refused("Agy 补充指令提交未确认。"))
