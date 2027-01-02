@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import replace
 
+from .center import Center, widget_owner
 from .bridge import parse_command
 from .config import Refused
 from .dashboard import Dashboard
@@ -24,6 +25,7 @@ class TopicHub:
         self.factories = dict(
             pi_factory=bridge.make_pi, codex_factory=bridge.make_codex, agy_factory=bridge.make_agy
         )
+        self.centers = {}
         self.sessions = {}
         self.dashboards = {}
         self.lanes = {}
@@ -39,6 +41,11 @@ class TopicHub:
                 self, thread, cfg, scoped, self.tg.for_topic(chat, thread), **self.factories
             )
         return self.sessions[key]
+
+    def center(self, chat):
+        if chat not in self.centers:
+            self.centers[chat] = Center(self, chat)
+        return self.centers[chat]
 
     def dashboard(self, chat):
         if chat not in self.dashboards:
@@ -63,15 +70,27 @@ class TopicHub:
         """Claim only once, before side effects. Never wait on a CLI in the poller."""
         if not self.db.accept(update):
             return
-        route = private_route(update, self.cfg.allowlist)
-        if not route:
-            return
-        chat, thread = route
-        cb = update.get("callback_query")
-        cmd, arg = (None, "") if cb else parse_command(update["message"]["text"].strip(), self.username)
-        board = cmd in ("tasks", "monitor") or bool(cb and cb["data"].startswith("dash:"))
-        # A slow startup in a topic must not hide the overview or any other topic.
-        lane = (chat, None if board else thread)
+        if "widget_query" in update:
+            chat = widget_owner(update, self.cfg.allowlist)
+            if not chat:
+                return
+            thread = self.center(chat).saved.get("thread", 0)
+            cmd, arg, target = None, "", "center"
+        else:
+            route = private_route(update, self.cfg.allowlist)
+            if not route:
+                return
+            chat, thread = route
+            cb = update.get("callback_query")
+            cmd, arg = (None, "") if cb else parse_command(update["message"]["text"].strip(), self.username)
+            target = thread
+            if cmd in ("tasks", "monitor") or (cb and cb["data"].startswith("dash:")):
+                target = None
+            if (cmd == "center" or (cb and cb["data"].startswith("cc:"))
+                    or (not cb and self.center(chat).is_reply(update["message"]))):
+                target = "center"
+        # No CLI waits on the overview lane, and vice versa.
+        lane = (chat, target)
         request = (thread, update, cmd, arg)
         if lane not in self.lanes:
             self.lanes[lane] = deque([request])
@@ -91,13 +110,25 @@ class TopicHub:
             while queue:
                 thread, update, cmd, arg = queue.popleft()
                 try:
-                    if target is None:
+                    if target == "center":
+                        center = self.center(chat)
+                        if "widget_query" in update:
+                            await center.click(thread, update["widget_query"], widget=True)
+                        elif "callback_query" in update:
+                            await center.click(thread, update["callback_query"])
+                        elif center.is_reply(update["message"]):
+                            await center.reply(thread, update["message"])
+                        else:
+                            await center.entry(thread, arg)
+                    elif target is None:
                         board = self.dashboard(chat)
                         if cmd:
                             await board.command(thread, cmd, arg)
                         else:
                             await board.callback(thread, update["callback_query"])
                     else:
+                        if self.center(chat).installing:
+                            raise Refused("正在启用对话中心，本条消息未执行。请稍后重新发送。")
                         session = self.session(chat, thread)
                         if not session.timer:
                             session.timer = asyncio.create_task(session.tick())
@@ -116,6 +147,14 @@ class TopicHub:
                         await self.tg.for_topic(chat, thread).card(text)
         finally:
             self.lanes.pop(lane, None)
+
+    async def _refresh_center(self, chat):
+        while True:
+            try:
+                await self.center(chat).tick()
+            except Exception as exc:
+                log.warning("对话中心刷新未完成：%s", type(exc).__name__)
+            await asyncio.sleep(3)
 
     async def _monitor(self, board):
         while True:
@@ -147,6 +186,7 @@ class TopicHub:
             for thread in self.db.known_topics(self.tg.bot_id, chat):
                 self.session(chat, thread)  # preferences only, no CLI start or prompt replay
             self._spawn(self._monitor(self.dashboard(chat)))
+            self._spawn(self._refresh_center(chat))
 
     async def shutdown(self):
         tasks = tuple(self.tasks)
@@ -178,7 +218,7 @@ class TopicHub:
                     try:
                         batch = await self.tg.call(
                             "getUpdates", offset=self.db.get("offset", 0), timeout=24 if ready else 0,
-                            allowed_updates=["message", "callback_query"],
+                            allowed_updates=["message", "callback_query", "widget_query"],
                         )
                         for update in batch:
                             self.submit(update)

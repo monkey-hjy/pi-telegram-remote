@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import workspaces
+from .center import _title
 from .bridge import Bridge
 from .config import Refused
 from .dashboard import TaskView
@@ -24,10 +25,19 @@ class TopicSession(Bridge):
         self.bot_username = hub.username
         self.selected_name = state.get("project")
         self.selected = not thread and not self.selected_name
+        self.topic_name = state.get("topic_name", "")
+        self.touched = state.get("touched", 0)
+        self.result_note = ""
         self._prepared = False
         self._preserve = False
         self.link = state.get("link")
         self.last_result = state.get("last_result")
+
+    def record_name(self, name):
+        self.topic_name = _title(name)
+        self.touched = time.time()
+        self.db.set("topic_name", name)
+        self.db.set("touched", self.touched)
 
     async def _projects(self):
         extra = await asyncio.to_thread(workspaces.discover, self.base)
@@ -125,7 +135,14 @@ class TopicSession(Bridge):
         await super().shutdown()
 
     async def finish(self, status, with_stats=True):
+        previous = self.run
         await super().finish(status, with_stats)
+        self.result_note = ""
+        if (previous and self.last_result and self.last_result[0] == "已完成"
+                and self.hub.center(self.active_chat).saved.get("summary")):
+            note = brief(previous.answer, 28)
+            if not any(c in note for c in ("/", "\\", "@", "`", "已脱敏")):
+                self.result_note = note
         if self.last_result:
             state, _, elapsed, updated = self.last_result
             # Store no question, answer or prompt body for the overview.
@@ -157,6 +174,12 @@ class TopicSession(Bridge):
         return TaskView(**base, status="idle")
 
     def home_actions(self):
+        center = self.hub.center(self.active_chat)
+        url = center.link(center.dedicated)
+        if url:
+            return [B("全部对话", "topic_url", url)]
+        if self.hub.username:
+            return [B("对话中心", "center")]
         return [B("任务总览", "tasks")]
 
     def project_actions(self):
@@ -215,6 +238,11 @@ class TopicSession(Bridge):
             raise Refused("未收到有效话题编号，请先核实 Telegram 中的话题列表。")
         target = self.hub.session(self.active_chat, thread)
         async with target.lock:
+            if not target.selected_name and len(name) <= 48:
+                try:
+                    target.record_name(name)
+                except Refused:
+                    pass
             await target.home()
 
     async def _tree_menu(self, page=0, mid=None):
@@ -231,6 +259,12 @@ class TopicSession(Bridge):
                                 [*rows, nav, [B("取消", "home")]], mid)
 
     async def action(self, b, mid):
+        center = self.hub.center(self.active_chat)
+        if center.dedicated and self.thread in (0, center.dedicated) and b.op not in (
+                "topics", "enable_topics", "release", "tasks", "monitor"):
+            return await center.entry(self.thread)
+        if b.op == "center":
+            return await self.hub.center(self.active_chat).entry(self.thread)
         if b.op in ("tasks", "monitor"):
             return await self.hub.dashboard(self.active_chat).command(self.thread, b.op)
         if b.op == "topics":
@@ -276,6 +310,21 @@ class TopicSession(Bridge):
         return await super().action(b, mid)
 
     async def command(self, cmd, cmd_arg, text):
+        center = self.hub.center(self.active_chat)
+        if cmd == "start":
+            return await center.entry(self.thread)
+        if center.dedicated and self.thread in (0, center.dedicated) and cmd not in ("topics", "release"):
+            return await center.entry(self.thread, "new" if cmd == "new" else "")
+        if cmd == "title":
+            if not self.thread:
+                raise Refused("请进入要改名的话题，发送 /title 新名称。")
+            name = _title(cmd_arg)
+            ok = await self.tg.call("editForumTopic", chat_id=self.active_chat,
+                                    message_thread_id=self.thread, name=name)
+            if ok is not True:
+                raise Refused("话题改名未确认，请核对侧栏。")
+            self.record_name(name)
+            return await self.home(note="对话名称已更新。")
         if cmd in ("projects", "worktree", "topics"):
             self.input = None
             op = {"projects": "discover", "worktree": "trees", "topics": "topics"}[cmd]

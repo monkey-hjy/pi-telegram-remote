@@ -24,7 +24,8 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = pty = termios = None  # type: ignore[assignment]
 
-from .backend import AGY_CAPABILITIES
+from .backend import AGY_CAPABILITIES, QuestionRequests
+from .agy_forms import parse_form
 from .config import Refused
 from .text import PublicSummaryFilter, brief
 
@@ -557,6 +558,9 @@ class Agy:
         self._model_config_id: str = ""
 
         self._prompt_task: asyncio.Task | None = None
+        self._forms = QuestionRequests()
+        self._supplements = {}
+        self._closing_turn = False
         self._loading_history = False
         self._turn_text: list[str] = []
         self._turn_thought_started = False
@@ -620,7 +624,7 @@ class Agy:
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientCapabilities": {},
+                    "clientCapabilities": {"elicitation": {"form": {}}},
                 },
                 timeout=15,
             )
@@ -732,6 +736,32 @@ class Agy:
             self.pending.pop(req_id, None)
 
     async def _reply_server_request(self, req_id, method: str, params: dict):
+        if method == "elicitation/create":
+            if type(req_id) not in (str, int) or not isinstance(params, dict):
+                return
+            if req_id in self._forms:
+                if self._forms.replayed(req_id, params):
+                    return
+                form = None
+            else:
+                form = parse_form(params)
+            task = self._prompt_task
+
+            def active():
+                return (task is not None and task is self._prompt_task and self._turn_active
+                        and not self.dead and not self._loading_history and not self._closing_turn
+                        and self.session_id and params.get("sessionId") == self.session_id)
+
+            async def respond(answers):
+                result = {"action": "cancel"} if answers is None else {
+                    "action": "accept", "content": form[1](answers)}
+                await self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+            if not form or not active() or self.events.full():
+                return await respond(None)
+            self._enqueue(self._forms.event(req_id, form[0], respond, active, source=params,
+                          item_id=params.get("toolCallId"), timeout=1800, auto_cancel=True))
+            return
         if method == "session/request_permission":
             options = params.get("options") if isinstance(params.get("options"), list) else []
             chosen = ""
@@ -786,6 +816,8 @@ class Agy:
                         )
                     continue
                 if "id" in msg:
+                    if type(msg["id"]) is not int:
+                        continue
                     fut = self.pending.get(msg["id"])
                     if fut and not fut.done():
                         if "error" in msg and msg["error"] is not None:
@@ -809,6 +841,7 @@ class Agy:
             log.warning("Agy 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
+            self._forms.clear()
             if self.proc and self.proc.returncode is None and self.proc.stdin and not self.proc.stdin.is_closing():
                 self.proc.stdin.close()
             for fut in self.pending.values():
@@ -818,6 +851,9 @@ class Agy:
 
     def _handle_notification(self, method: str, params: dict):
         if params.get("sessionId") and self.session_id and params["sessionId"] != self.session_id:
+            return
+        if method in ("$/cancelRequest", "notifications/cancelled"):
+            self._forms.revoke(params.get("requestId", params.get("id")))
             return
         if method != "session/update":
             return
@@ -842,6 +878,9 @@ class Agy:
                     )
             return
 
+        if kind == "plan" and self._turn_active:
+            self._enqueue({"type": "task_plan", "steps": upd.get("entries")}, drop_if_full=True)
+            return
         if kind == "agent_thought_chunk":
             txt = _extract_chunk_text(upd.get("content"))
             if txt:
@@ -889,6 +928,8 @@ class Agy:
             return
 
         if kind == "tool_call_update":
+            if upd.get("status") in ("completed", "failed", "cancelled"):
+                self._forms.revoke_item(upd.get("toolCallId"))
             cid = str(upd.get("toolCallId") or "")
             status = str(upd.get("status") or "").lower()
             if status in ("completed", "failed", "cancelled", "error"):
@@ -1218,6 +1259,8 @@ class Agy:
             raise Refused("Agy 仍在处理上一条消息。")
         self._turn_text = []
         self._turn_thought_started = False
+        self._forms.clear()
+        self._closing_turn = False
         self._turn_active = True
         self._turn_live_total = 0
         self._turn_usage_reported = None
@@ -1267,6 +1310,19 @@ class Agy:
                 },
                 timeout=3600,
             )
+            # A second prompt may complete after the first one. Its response
+            # belongs to this run and must never settle a subsequent queue item.
+            if self._supplements:
+                for future in tuple(self._supplements.values()):
+                    reply = await asyncio.wait_for(future, 3600)
+                    if not isinstance(reply, dict) or reply.get("stopReason") not in ("end_turn", "cancelled"):
+                        err_msg = "Agy 补充指令结果未确认，请检查原会话。"
+                    elif reply["stopReason"] == "cancelled":
+                        self._enqueue({"type": "supplement", "state": "已取消"})
+                        if not self._closing_turn:
+                            err_msg = "Agy 已取消补充指令，请核实会话。"
+                    else:
+                        self._enqueue({"type": "supplement", "state": "已收到引擎回执"})
             if isinstance(res, dict):
                 stop_reason = res.get("stopReason")
                 if isinstance(res.get("usage"), dict):
@@ -1282,7 +1338,17 @@ class Agy:
             err_msg = brief(str(exc), 200) or "Agy 执行失败。"
         except OSError:
             err_msg = "Agy 通信失败，请核实会话状态。"
+        except TimeoutError:
+            err_msg = "Agy 补充指令结果未确认，不会重试。"
         finally:
+            self._forms.clear()
+            for rid, future in self._supplements.items():
+                self.pending.pop(rid, None)
+                if not future.done():
+                    future.cancel()
+                elif not future.cancelled():
+                    future.exception()
+            self._supplements.clear()
             self._prompt_task = None
 
         self._commit_turn_usage(result_usage)
@@ -1325,12 +1391,28 @@ class Agy:
             self._schedule_quota_refresh(emit_event=True)
 
     async def steer(self, text: str):
-        del text
-        raise Refused("Agy 当前不支持运行中插话，请等待本轮结束或发送排队消息。")
+        if not self._turn_active or not self._prompt_task or self._closing_turn or self._supplements:
+            raise Refused("当前轮次已结束或已有补充指令，请等待回执。")
+        # Register before writing, without yielding to a competing end_turn.
+        rid = self._next_id
+        self._next_id += 1
+        future = asyncio.get_running_loop().create_future()
+        self.pending[rid] = self._supplements[rid] = future
+        try:
+            await self._send({"jsonrpc": "2.0", "id": rid, "method": "session/prompt",
+                              "params": {"sessionId": self.session_id,
+                                         "prompt": [{"type": "text", "text": text}]}})
+        except (Refused, OSError):
+            if not future.done():
+                future.set_exception(Refused("Agy 补充指令提交未确认。"))
+            raise
+        return "已提交，等待 Agy 回执"
 
     async def abort(self):
         if not self.session_id or self.dead or not self._turn_active:
             raise Refused("Agy 没有可停止的活动轮次，请等待执行结果。")
+        self._closing_turn = True
+        self._forms.clear()
         await self._send(
             {
                 "jsonrpc": "2.0",

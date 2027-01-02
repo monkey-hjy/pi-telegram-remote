@@ -109,6 +109,7 @@ def doctor(cfg):
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--replay-user-messages",
                 "--permission-mode",
                 "--permission-prompt-tool",
                 "--session-id",

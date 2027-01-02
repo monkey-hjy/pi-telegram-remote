@@ -154,8 +154,60 @@ class QuestionModel(ProxyToolModel):
         return [{"type": "text", "text": "format selected"}]
 
 
+class SupplementModel(ProxyToolModel):
+    def response_blocks(self, number):
+        if number == 1:
+            self.server.entered.set()
+            if not self.server.proceed.wait(12):
+                raise TimeoutError("fixture")
+        return [{"type": "text", "text": "first result" if number == 1 else "supplement received"}]
+
+
 @requires_cli("claude")
 class RealTopicClaude(unittest.IsolatedAsyncioTestCase):
+    async def test_supplement_echo_and_result_share_the_original_run(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cfg, _ = config(base)
+        cfg = replace(cfg, backend="claude", backends=("claude",))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SupplementModel)
+        server.requests = []
+        server.entered, server.proceed = threading.Event(), threading.Event()
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
+        worker.start()
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(base), "PATH": os.environ["PATH"], "NO_PROXY": "127.0.0.1,localhost",
+            "CLAUDE_CONFIG_DIR": str(base / "claude"), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}", "ANTHROPIC_API_KEY": "local-fixture",
+        }, clear=True))
+        state = State(cfg.state)
+        tg = TopicWire()
+        hub = TopicHub(Bridge(cfg, state, tg))
+        try:
+            actor = hub.session(123, 10)
+            await actor.prepare()
+            await actor.connect(actor.project)
+            await actor.update(routed(10, message("first prompt")))
+            await until(server.entered.is_set, 15)
+            mid = actor.run.card
+            await actor.update(routed(10, click(tg.button(mid, "补充指令"), mid)))
+            reply = message("add this instruction")
+            reply["message"]["reply_to_message"] = {"message_id": tg.counter}
+            await actor.update(routed(10, reply))
+            server.proceed.set()
+            await until(lambda: actor.run is None, 15)
+            self.assertGreaterEqual(len(server.requests), 2)
+            self.assertIn("add this instruction", str(server.requests[-1]["messages"]))
+            self.assertEqual(actor.snapshot().status, "done")
+            self.assertIn("supplement received", tg.visible(tg.counter))
+            self.assertEqual(state.db.execute("select count(*) from runs").fetchone()[0], 1)
+        finally:
+            server.proceed.set()
+            await hub.shutdown()
+            state.db.close()
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+            worker.join()
+
     async def test_answer_button_completes_the_original_ask_user_question(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         cfg, _ = config(base)

@@ -46,6 +46,7 @@ from .text import (
 )
 from .ui import Button as B
 from .ui import Panels, paginate
+from .activity import Activity
 
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 5
@@ -62,6 +63,9 @@ READONLY_TOOLS = {
 }
 BRIDGE_COMMANDS = {
     "start",
+    "center",
+    "title",
+    "timeline",
     "menu",
     "cancel",
     "richcheck",
@@ -153,6 +157,7 @@ class Run:
     usage: dict = field(default_factory=dict)
     nodes: deque = field(default_factory=lambda: deque(maxlen=60))
     milestones: list = field(default_factory=list)
+    activity: Activity = field(default_factory=Activity)
     milestone_index: dict = field(default_factory=dict)
     progress: tuple | None = None
     progress_label: str = "工具进度"
@@ -233,6 +238,9 @@ class Bridge:
         self.tg = tg
         self.ui = Panels(tg)
         self.questions = QuestionInbox(self)
+        self.last_timeline = []
+        self.steer_prompts = {}
+        self.old_steer = self.db.get("steer_cards", [])
         self.make_pi = pi_factory
         self.make_codex = codex_factory
         self.make_agy = agy_factory
@@ -531,6 +539,9 @@ class Bridge:
         if not self.backend:
             await self.connect(self.project, backend_name=self.backend_name)
 
+    def _steer_label(self):
+        return "补充指令" if self._active_backend_name() in ("agy", "claude") else "纠正方向"
+
     def _home_status(self):
         if self.compacting:
             return "压缩上下文中", "压缩完成后才能发送新任务。"
@@ -585,7 +596,7 @@ class Bridge:
         if self.run:
             row = [B("刷新进度", "home")]
             if not self.run.stopping and not self.questions.waiting and self._backend_caps().supports_steer:
-                row.append(B("纠正方向", "steer", self.run.id))
+                row.append(B(self._steer_label(), "steer", self.run.id))
             rows.append(row)
         elif not self.compacting:
             rows.append(self._project_choices("新建任务"))
@@ -1334,13 +1345,24 @@ class Bridge:
                 None,
             )
             return await self.tg.result(last or "这段会话还没有公开答复。", self.simple)
+        if op == "timeline":
+            if not self.run or self.run.id != arg:
+                raise Refused("该轮任务已结束，请发 /timeline 查看最近操作。")
+            return await self.timeline()
         if op == "steer":
             if not self.run or arg != self.run.id:
                 raise Refused("任务已结束。")
-            if self.run.stopping or not self._backend_caps().supports_steer:
-                raise Refused("当前任务无法纠正方向。")
-            self.input = ("steer", arg)
-            return await self.tg.card("请发一句纠正方向的话；不会撤销已经执行的操作。")
+            if self.run.stopping or self.questions.waiting or not self._backend_caps().supports_steer:
+                raise Refused("当前任务无法补充指令。")
+            result = await self.tg.call("sendMessage", chat_id=self.active_chat,
+                text="补充本轮 · 请回复这条消息。普通消息仍会排队，不会撤销已执行的操作。",
+                reply_markup={"force_reply": True, "input_field_placeholder": "只补充当前任务"})
+            self.tg._check_receipt(result, None)
+            prompt = result["message_id"]
+            self.steer_prompts = {prompt: arg}
+            self.old_steer = [*self.old_steer[-63:], prompt]
+            self.db.set("steer_cards", self.old_steer)
+            return prompt
         if op == "stop":
             return await self.stop(arg)
         raise Refused("不支持的操作。")
@@ -1399,6 +1421,25 @@ class Bridge:
                     return
                 return await self.action(b, msg["message_id"])
             text = msg["text"].strip()
+            reply = msg.get("reply_to_message", {})
+            parent = reply.get("message_id")
+            if parent in self.old_steer or str(reply.get("text", "")).startswith("补充本轮 ·"):
+                key = self.steer_prompts.pop(parent, None)
+                if (not self.run or self.run.id != key or self.run.stopping
+                        or self.questions.waiting or not self.questions._own_card(reply)):
+                    raise Refused("补充指令已失效，未作为新任务发送。")
+                if text.startswith("/"):
+                    return await self.tg.card("已取消补充。请单独发送命令。")
+                try:
+                    receipt = await self.backend.steer(text)
+                except (Refused, OSError):
+                    self.run.activity.supplement = "未确认，不重发"
+                    raise Refused("补充指令未确认，请核实原任务，不会自动重发。") from None
+                note = receipt if isinstance(receipt, str) else "引擎已接收"
+                self.run.activity.supplement = note
+                self.run.add_milestone("↪ 补充指令 · " + note)
+                await self.maybe_refresh_run(self.run, force=True)
+                return await self.tg.card(note)
             if await self.questions.on_message(msg, text):
                 return
             cmd, cmd_arg = parse_command(text, self.bot_username)
@@ -1406,7 +1447,10 @@ class Bridge:
                 commands = {"menu": "查看当前项目、任务状态和操作", "new": "选择项目，打开新会话"}
                 if set(self.cfg.backends) - {"claude"}:
                     commands["history"] = "查找并接续历史任务（不含 Claude）"
+                if hasattr(self, "hub"):
+                    commands.update(center="打开对话中心，跨话题查看进度", title="修改当前对话名称")
                 commands.update({
+                    "timeline": "本轮计划、子任务与最近操作",
                     "tasks": "查看所有话题的任务和主机负载",
                     "stop": "请求停止当前任务并清空队列",
                     "answer": "回答本话题的当前问题",
@@ -1442,7 +1486,21 @@ class Bridge:
                     )
             return await self.command(cmd, cmd_arg, text)
 
+    async def timeline(self, page=0):
+        if self.run:
+            lines = [*self.run.activity.lines(full=True), "最近操作",
+                     *(brief(m["display"], 110) for m in self.run.milestones)]
+        else:
+            lines = self.last_timeline or self.db.get("timeline", [])
+        if not lines:
+            return await self.tg.card("本话题暂无操作记录。")
+        batch, index, count = paginate(lines, page, 14)
+        return await self.tg.card(f"执行记录 · {index+1}/{count} 页\n" + "\n".join(batch)
+                                  + (f"\n下一页 /timeline {index+2}" if index+1 < count else ""))
+
     async def command(self, cmd, cmd_arg, text):
+        if cmd == "timeline":
+            return await self.timeline(int(cmd_arg)-1 if cmd_arg.isdecimal() and len(cmd_arg) < 5 else 0)
         if cmd == "plan":
             if self._active_backend_name() != "codex":
                 raise Refused("计划模式仅用于 Codex，请先选择 Codex 会话。")
@@ -1526,14 +1584,6 @@ class Bridge:
                 await self.backend.set_session_name(new_name)
                 self.info = await self.backend.get_state()
                 return await self.home(note="任务名已更新。")
-            if op == "steer" and self.run and self.run.id == key:
-                await self.backend.steer(text)
-                self.run.add_milestone(f"↪ 纠正方向：{brief(text, 60)}", important=True)
-                self.run.nodes.append(f"纠正方向：{brief(text, 60)}")
-                await self.maybe_refresh_run(self.run, force=True)
-                return await self.tg.card(
-                    f"{self._backend_label()} 已接到纠正方向，将在下一个可介入的节点处理。"
-                )
             raise Refused("原输入已失效，不会投递到其他任务。")
         if self.compacting:
             raise Refused("上下文正在压缩中，请稍候完成后再发送新任务。")
@@ -1611,6 +1661,10 @@ class Bridge:
             backend_label=label,
         )
         fallback = self.status(r)
+        if progress := r.activity.lines():
+            section = "\n".join(progress)
+            blocks.insert(2, presentation.para(section))
+            fallback += "\n\n" + section
         if r.public_summary:
             fallback += "\n思考摘要：" + r.public_summary
         if r.public_update:
@@ -1626,13 +1680,13 @@ class Bridge:
         r.dirty = False
         run_btns = [B("查看节点", "run_nodes", r.id)]
         if not r.stopping:
-            if self._backend_caps().supports_steer:
-                run_btns.append(B("纠正方向", "steer", r.id))
+            if self._backend_caps().supports_steer and not self.questions.waiting:
+                run_btns.append(B(self._steer_label(), "steer", r.id))
             run_btns.append(B("停止", "stop", r.id, "danger"))
         return await self.ui.show(
             self.epoch,
             fallback,
-            [run_btns],
+            [run_btns, [B("计划与操作记录", "timeline", r.id)]],
             r.card or None,
             blocks=blocks,
         )
@@ -1709,8 +1763,7 @@ class Bridge:
         if r.stopping:
             raise Refused("停止请求已发出，请等待引擎确认。")
         r.stopping = True
-        if self.input and self.input[0] == "steer":
-            self.input = None
+        self.steer_prompts.clear()
         r.add_milestone(f"■ 收到停止请求，等待 {self._backend_label()} 确认", key="stop")
         self.queue.clear()
         try:
@@ -1827,7 +1880,19 @@ class Bridge:
                     r = self.run
                     if not r:
                         continue
-                    if kind == "turn_start":
+                    if kind == "task_plan":
+                        r.activity.steps(e.get("steps"))
+                        r.dirty = True
+                        await self.maybe_refresh_run(r)
+                    elif kind == "subtask":
+                        r.activity.worker(e.get("key"), e.get("label"), e.get("state"))
+                        r.dirty = True
+                        await self.maybe_refresh_run(r)
+                    elif kind == "supplement":
+                        r.activity.supplement = brief(e.get("state", ""), 40)
+                        r.dirty = True
+                        await self.maybe_refresh_run(r)
+                    elif kind == "turn_start":
                         r.turns += 1
                         r.phase = "等待模型响应"
                         r.draft = ""
@@ -1864,6 +1929,8 @@ class Bridge:
                             r.phase = "正在生成回复"
                         await self.maybe_refresh_run(r)
                     elif kind == "preview":
+                        if not r.active_tools and not r.stopping:
+                            r.phase = "正在生成回复"
                         r.draft = (r.draft + str(e.get("text", "")))[:9000]
                     elif kind == "usage_updated":
                         had_total = r.usage.get("totalTokens") is not None
@@ -1891,6 +1958,12 @@ class Bridge:
                     elif kind in ("tool_execution_start", "tool_execution_end"):
                         tool = e.get("toolName") or ""
                         call_id = e.get("toolCallId") or ""
+                        args = e.get("args") if isinstance(e.get("args"), dict) else {}
+                        if kind.endswith("start") and tool in ("TodoWrite", "update_plan"):
+                            r.activity.steps(args.get("todos", args.get("plan")))
+                        if tool in ("subAgentActivity", "Agent", "Task") and call_id:
+                            state = "running" if kind.endswith("start") else ("failed" if e.get("isError") else "completed")
+                            r.activity.worker(call_id, args.get("description"), state)
                         is_nested = bool(e.get("parentToolCallId"))
                         is_readonly = bool(e.get("readonly")) or (tool in READONLY_TOOLS)
                         if kind.endswith("start"):
@@ -2204,8 +2277,6 @@ class Bridge:
                 note = "停止请求未获确认。"
             r.add_milestone(note, key="stop")
         r.public_summary = r.public_update = r.draft = r.last_draft = ""
-        if self.input and self.input[0] == "steer":
-            self.input = None
         try:
             stats = {}
             if with_stats and self.backend and not self.backend.dead:
@@ -2280,6 +2351,10 @@ class Bridge:
                 self.run = None
                 self.last_activity = time.monotonic()
                 self.last_result = (status, r.title, int(self.last_activity - r.start), time.time())
+                self.steer_prompts.clear()
+                self.last_timeline = [status, *r.activity.lines(full=True),
+                                      *(brief(m["display"], 110) for m in r.milestones)]
+                self.db.set("timeline", r.activity.record(r.milestones, r.turns, status))
         if self.queue:
             text = self.queue.popleft()
             try:

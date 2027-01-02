@@ -17,7 +17,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = {"pi_remote/public-summary.ts", "pi_remote/tools.ts", "pi_remote/status.html"}
+ASSETS = {"pi_remote/public-summary.ts", "pi_remote/tools.ts", "pi_remote/status.html", "pi_remote/center.html"}
 REQUIRED = {
     "pyproject.toml",
     "MANIFEST.in",
@@ -37,6 +37,7 @@ REQUIRED = {
     "docs/topic-development.md",
     "docs/topic-replay.md",
     "scripts/benchmark.py",
+    "scripts/check_center.cjs",
     "scripts/check_privacy.py",
     "scripts/check_release.py",
     "tests/__init__.py",

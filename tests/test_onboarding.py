@@ -23,7 +23,7 @@ from tests.support import save
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE_FLAGS = (
     "--input-format --output-format stream-json --verbose --include-partial-messages "
-    "--permission-mode --permission-prompt-tool --session-id"
+    "--permission-mode --permission-prompt-tool --session-id --replay-user-messages"
 )
 
 

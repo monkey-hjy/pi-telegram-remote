@@ -557,6 +557,10 @@ class _TopicTelegram(Telegram):
             body["chat_id"] = chat_id
             if thread_id:
                 body["message_thread_id"] = thread_id
+        elif method == "editForumTopic":
+            if not thread_id:
+                raise TelegramError(0, "普通私聊没有话题编号。")
+            body.update(chat_id=chat_id, message_thread_id=thread_id)
         elif method.startswith(("editMessage", "deleteMessage")) or method in (
             "pinChatMessage", "unpinChatMessage"
         ):

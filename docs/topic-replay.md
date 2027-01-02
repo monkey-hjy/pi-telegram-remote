@@ -49,3 +49,10 @@ git diff --check
 - `tests.test_topic_native` 同时启动两个 Codex 0.180.0 进程。A 请求被门闩阻塞；B 用原生 Plan 的 `request_user_input` 询问导出格式，模拟按钮回答后验证模型端收到选项，B 先完成，再放行 A。断言两个 PID、原生会话、目录不同，结果只到各自原话题。另验证 Claude Code 2.1.358 的 `AskUserQuestion` 与 Pi 1.6.1 扩展的回答回到原生请求。Agy 1.6.7 覆盖配置与握手，不声称有原生问答卡。
 - 在旧版和改造版上均复现了 Pi 1.6 的测试会话保留 `--no-tools`，导致回环写入用例失败。改为用原生默认工具建立测试会话，不在恢复用户历史时开启被禁用的工具。Claude 有需要非 root 的原生工具用例，改用隔离的普通用户执行测试。Pi 首轮提问还复现了等待 `prompt` 与等待回答互相阻塞，修复后重跑通过。
 - 未在自动回放中调用线上模型、发送真实 Bot 消息或验证手机锁屏推送。线上轮询就绪、用户设备的呈现与通知是分开的验收项。
+
+
+## 对话中心附加回放
+
+`python -m unittest -v tests.test_center tests.test_progress_protocols` 使用合成更新及原生协议事件检查私聊隔离、错话题、重放、旧按钮、分页、定向回答、操作记录、Agy 表单和多请求结束顺序。配有 Playwright 和 Chrome 的开发机可执行 `node scripts/check_center.cjs` 进行离线 Widget 回放。真实 CLI 回环测试还覆盖 Claude 补充指令在同一任务内收到后续结果。Agy 的真实握手与模拟表单测试分开记录。
+
+在专用测试 Bot 中使用 `/start`、`/center plain`、`/center setup`，核对侧栏跳转、置顶、文字回答和 `/timeline`。客户端呈现、推送和账号能力需单独核实。回退时保留 SQLite 的最新消费位置，停服后将新检出移至保留目录，旧检出恢复到 systemd 工作目录，启动后只验本次 InvocationID 下的就绪记录。若已经消费新消息，请勿恢复备份覆盖数据库。

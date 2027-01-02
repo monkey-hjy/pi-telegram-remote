@@ -2,5 +2,5 @@ include README.en.md CONTRIBUTING.md SECURITY.md CHANGELOG.md 开源推进计划
 include config.example.toml start-mac.command
 include deploy/pi-telegram-remote.service.example examples/mac-smoke/验收样例.md
 include AGENTS.md docs/release-checks.md docs/topic-development.md docs/topic-replay.md
-include scripts/benchmark.py scripts/check_privacy.py scripts/check_release.py
+include scripts/check_center.cjs scripts/benchmark.py scripts/check_privacy.py scripts/check_release.py
 include tests/__init__.py tests/support.py tests/test_*.py

@@ -1,5 +1,7 @@
 # Pi Remote 多对话交互规则与预览说明
 
+> **实现更新**　原型之后已接入 Telegram 话题、Widget 与普通消息入口。现行操作请看 [对话中心](../README.md#对话中心) 和 [运行约束](topic-development.md)。以下保留原型评审时的状态。
+
 基于 `190d724` 整理。前两节记录当前实现，后面是待确认的设计。打开[本地网页预览](preview/conversation-center.html)可以试用。所有项目、过程和结果都是示例，预览不连接 Telegram、模型或实际目录。
 
 ## 1. 现有多 Agent 交互规则

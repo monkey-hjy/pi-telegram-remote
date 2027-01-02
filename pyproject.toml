@@ -20,4 +20,4 @@ packages = ["pi_remote"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-pi_remote = ["public-summary.ts", "tools.ts", "status.html"]
+pi_remote = ["public-summary.ts", "tools.ts", "status.html", "center.html"]

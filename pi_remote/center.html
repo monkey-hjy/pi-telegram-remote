@@ -1,0 +1,42 @@
+<style>
+*{box-sizing:border-box}body{margin:0;padding:10px 10px 16px;font:14px system-ui;color:var(--tg-theme-text-color,#172638);--ink:var(--tg-theme-hint-color,#68798c);--blue:var(--tg-theme-link-color,#207cc4);--wash:var(--tg-theme-secondary-bg-color,#edf4fa)}
+header,nav,button,.row,h3{display:flex;align-items:center;gap:6px}header,nav{justify-content:space-between}h2{font-size:17px;margin:0;white-space:nowrap}button{border:0;background:none;color:var(--blue);padding:6px 4px;min-height:32px;font:600 13px system-ui;justify-content:center;border-radius:8px;cursor:pointer}button:active{background:var(--wash)}#new{background:var(--tg-theme-button-color,#2589da);color:var(--tg-theme-button-text-color,#fff);padding:6px 10px}h3{font-size:12px;margin:10px 0 2px;color:var(--ink)}h3:before{content:"";background:var(--tone);height:7px;width:7px;border-radius:50%}.row{width:100%;padding:5px 0;color:inherit;font-weight:400;text-align:left}.mark{width:32px;height:32px;display:grid;place-items:center;border-radius:10px;background:var(--wash);font-weight:700;color:var(--blue);font-size:15px}.copy{flex:1;min-width:0}strong,small,#notice{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}strong{font-size:14px}small{color:var(--ink);font-size:11px;margin-top:2px}.go{color:var(--blue);font-weight:500;font-size:12px}nav{margin-top:9px;border-top:1px solid var(--wash);gap:0}nav button{font-size:12px;padding:5px 2px}#notice{color:var(--ink);font-size:11px;min-height:16px}button:disabled{opacity:.4}
+</style>
+<header><h2>对话中心</h2><button id="new">＋ 新对话</button></header>
+<div id="rows"></div><nav></nav><div id="notice" role="status"></div>
+<script>
+(function(w){
+ if(!w)return
+ const $=s=>document.querySelector(s),rows=$('#rows'),nav=$('nav'),notice=$('#notice')
+ function el(parent,tag,cls,text){
+  const n=document.createElement(tag);n.className=cls;n.textContent=text||'';parent.appendChild(n);return n
+ }
+ function render(){
+  const d=JSON.parse(w.chatData||'{}')
+  if(!Array.isArray(d.t))return
+  function ask(op){
+   notice.textContent='正在更新…'
+   w.request('cc:'+d.v+':'+op).then(a=>notice.textContent=a.result||'',()=>notice.textContent='操作未确认，请用 /center 刷新')
+  }
+  rows.replaceChildren();nav.replaceChildren()
+  $('#new').onclick=()=>ask('new')
+  let group=-1
+  d.t.forEach(([id,g,name,agent,label])=>{
+   if(group!==g){
+    const h=el(rows,'h3','',['等你回答','进行中','最近结果','其他对话'][g])
+    h.style.setProperty('--tone',['#dd942c','#309be5','#30ad83','#8190a3'][g]);group=g
+   }
+   const b=el(rows,'button','row')
+   el(b,'span','mark',({Codex:'⌘',Pi:'π',Claude:'✳',Agy:'A'})[agent]||agent[0])
+   const col=el(b,'span','copy');el(col,'strong','',name);el(col,'small','',agent+' · '+label)
+   el(b,'span','go',['去回答','看进度','看结果','进入'][g]+' ›')
+   b.onclick=()=>w.openTelegramLink('https://t.me/'+d.u+'/'+id)
+  })
+  if(!d.t.length)el(rows,'p','','这里还没有对话。选好项目和引擎，就能开始。')
+  function btn(t,op,disabled){const b=el(nav,'button','',t);b.disabled=disabled;b.onclick=()=>ask(op)}
+  btn('‹ 上页','prev',!d.p);btn(d.f||'筛选','filter');btn('刷新','refresh');btn('下页 ›','next',d.p+1>=d.n)
+  notice.textContent=(d.p+1)+' / '+d.n+'　'+d.count+' 个对话'
+ }
+ w.onEvent('chatDataChanged',render);render();if(w.ready)w.ready()
+})(window.TelegramWidget)
+</script>

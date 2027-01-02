@@ -37,8 +37,8 @@ On macOS, run `./start-mac.command` or double-click it in Finder. It checks the 
 | --- | --- | --- | --- | --- | --- |
 | Pi 1.1.0 | RPC and bundled extension | Yes | Yes | Instructions, cancellation and auto-compaction setting | No |
 | Codex 0.180.0 | `app-server --stdio` | Yes | Yes | Plain `/compact` only | When available |
-| Agy 1.6.5 | `acp --stdio` | Handoff requires a verifiable version | No | No | ACP or local CLI probe |
-| Claude Code 2.1.352 | `-p` with `stream-json` | No, `/release` closes the session | No | CLI managed | No |
+| Agy 1.6.5 | `acp --stdio` | Handoff requires a verifiable version | Experimental supplement | No | ACP or local CLI probe |
+| Claude Code 2.1.352 | `-p` with `stream-json` | No, `/release` closes the session | Supplement | CLI managed | No |
 
 The versions identify the local test environment. Coverage varies by CLI. See the [test record](docs/release-checks.md) for limits. Claude tracks reported background work and distinguishes a successful end of turn from completion of the user's objective. Agy desktop actions and CLI quota probes are skipped if a custom data directory cannot be honored.
 
@@ -46,6 +46,14 @@ The versions identify the local test environment. Coverage varies by CLI. See th
 - Open `/menu` to check the current project and what happens to your next message. Send text to continue an idle conversation. During a run, use 刷新进度 to refresh the queue count. Answer structured questions on the question card. 更多操作 contains session, usage and topic controls. Closing a session from the menu requires confirmation; `/release` requests closure immediately.
 - Use `/new` to choose a project and `/menu` to set model or reasoning options. Changes during a run apply to the next task. Up to five ordinary messages can wait. `/stop` clears pending work and requests cancellation. It cannot undo actions already taken.
 - `/context` and `/nodes` show usage and important events. `/quota` requests an update on supported backends. Reports may show cached values. `/richcheck` sends a live sample without contacting a model. Check the table and paste the copy button's text to verify `ok = 0 < n and a & b`. A network error may leave delivery uncertain. Check the chat before retrying.
+
+## Conversation center
+
+Send `/start` or `/center` to view private topic links grouped by unanswered questions, active work and results. Use the filter button or `/center find words` to search names and projects. `/center plain` switches to native buttons and `/center widget` requests a fresh widget. Only the latest index receives updates. The new conversation wizard binds a project, engine and name. The CLI starts on the first task. Rename a topic with `/title Name`.
+
+Use `/topics` to check Telegram topic mode. When idle, release any unthreaded session and use `/center setup` to explicitly create and pin a dedicated index. This turns the ordinary private chat into an entry point until disabled. Pinning and short result previews are opt-in. Short previews can appear on lock screens. The bridge keeps them in memory only and filters common secrets.
+
+Use `/timeline` for reported plan steps, subtask status and recent operations. After restart only recent operation categories and counts remain. To steer, reply directly to the prompt that follows the steer button. Ordinary messages still queue. Claude needs `--replay-user-messages` and may process the supplement as a follow-up. Agy allows one additional ACP prompt per run. A missing receipt never triggers a resend.
 
 ## Run projects in parallel
 
@@ -55,7 +63,7 @@ The versions identify the local test environment. Coverage varies by CLI. See th
 4. `/tasks` lists this user's topics and host load, links to topics and offers a confirmed stop for a specific run. `/monitor` attempts to pin one live card per chat. It refreshes CPU, load averages, memory, swap, disk and job status roughly every 20 seconds. The first CPU sample and missing metrics show as unavailable. `/monitor off` stops updates. Results and questions are new messages in the original topic; mobile alerts depend on Telegram and OS settings.
 5. `idle_release_minutes` defaults to `0` (off). A positive integer permits verified handoff for eligible inactive topic sessions. After restart, only unchanged, safely released sessions can resume on demand. Queued inputs, interrupted jobs and question answers are never replayed.
 
-Structured questions are routed to the original topic. Click choices, reply to the card or use `/answer text` for free-form questions. `/cancel` cancels the question, `/stop` requests cancellation of that topic's task. Each card is valid up to 30 minutes or the native deadline. Supported: Codex `requestUserInput`, Claude Code `AskUserQuestion` via `--permission-prompt-tool stdio`, and ordinary Pi `select`, `input`, `editor` dialogs. Some Codex versions only ask in Plan mode: select `/plan on` while idle and `/plan off` to return to development; then send the next task. Regular text questions (including Agy) remain normal conversation. Never send secrets. These controls do not approve tool execution.
+Structured questions are routed to the original topic. Click choices, reply to the card or use `/answer text` for free-form questions. `/cancel` cancels the question, `/stop` requests cancellation of that topic's task. Each card is valid up to 30 minutes or the native deadline. Supported: Codex `requestUserInput`, Claude Code `AskUserQuestion` via `--permission-prompt-tool stdio`, ordinary Agy ACP `elicitation/create` forms, and Pi `select`, `input`, `editor` dialogs. Some Codex versions only ask in Plan mode: select `/plan on` while idle and `/plan off` to return to development; then send the next task. Regular text questions remain normal conversation. Never send secrets. These controls do not approve tool execution.
 
 ## Continue on the same host
 

@@ -26,6 +26,9 @@ class Panels:
         for row in rows:
             cells = []
             for b in row:
+                if b.op == "topic_url":
+                    cells.append({"text": brief(b.text, 64), "url": b.arg})
+                    continue
                 key = next(
                     (
                         k

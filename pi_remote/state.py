@@ -92,9 +92,10 @@ class State:
 
     def known_topics(self, bot, chat):
         prefix = f"topic:{bot}:{chat}:"
-        return [int(k[len(prefix):].split(":")[0]) for (k,) in self.db.execute(
-            "SELECT k FROM kv WHERE k GLOB ?", (prefix + "*:project",)
-        )]
+        return sorted({int(k[len(prefix):].split(":")[0]) for (k,) in self.db.execute(
+            "SELECT k FROM kv WHERE k GLOB ? OR k GLOB ?",
+            (prefix + "*:project", prefix + "*:topic_name"),
+        )})
 
     def get(self, k, default=None):
         r = self.db.execute("SELECT v FROM kv WHERE k=?", (self._prefix + k,)).fetchone()

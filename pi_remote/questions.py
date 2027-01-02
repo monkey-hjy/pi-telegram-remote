@@ -41,6 +41,7 @@ class _Request:
     valid: Callable[[], bool] | None
     deadline: float
     mid: int = 0
+    reply_mid: int = 0
     answers: list[list[str]] = field(default_factory=list)
     selected: set[int] = field(default_factory=set)
     page: int = 0
@@ -144,6 +145,7 @@ def _render(req):
         lines.append("勾选后点「确认选择」，再次点击可取消勾选。")
         rows.append([Button(f"确认选择（{len(req.selected)}）", "question", "confirm", "primary")])
     if q.free_text:
+        rows.append([Button("文字回答", "question", "text")])
         lines.append("回复这张卡；只有一张待答卡时，也可发 /answer 内容。" + ("文字会代替已选项。" if req.selected else ""))
     rows.append([Button("取消问答", "question", "cancel", "danger")])
     return "\n".join(lines), rows
@@ -188,7 +190,7 @@ class QuestionInbox:
 
     def _find(self, mid):
         if type(mid) is int and mid > 0:
-            return next((r for r in self._pending if r.mid == mid), None)
+            return next((r for r in self._pending if mid in (r.mid, r.reply_mid)), None)
         return None
 
     def _own_card(self, reply):
@@ -243,6 +245,8 @@ class QuestionInbox:
 
     async def _show(self, req, *, new=False):
         old = req.mid
+        if new:
+            req.reply_mid = 0
         # Panels otherwise reuses keys for unchanged buttons. A fresh keyboard
         # on every toggle/page makes even a double tap a single operation.
         if old:
@@ -313,7 +317,16 @@ class QuestionInbox:
         if not req or not any(b is button for b in req.buttons) or await self._settle(req):
             return True
         action = button.arg
-        if action == "cancel":
+        if action == "text" and req.current.free_text:
+            tg = self.bridge.tg
+            result = await tg.call("sendMessage", chat_id=tg.owner, text=_TITLE+"请回复这条消息作答。",
+                                   reply_markup={"force_reply": True, "input_field_placeholder": "回答当前问题"})
+            tg._check_receipt(result, None)
+            req.reply_mid = result["message_id"]
+            self._cards.append(req.reply_mid)
+            if self._db is not None:
+                self._db.set("question_cards", list(self._cards))
+        elif action == "cancel":
             await self._settle(req, cancel=_CANCEL)
         elif action == "confirm":
             if req.selected:

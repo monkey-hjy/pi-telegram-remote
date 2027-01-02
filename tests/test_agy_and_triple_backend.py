@@ -859,7 +859,7 @@ path = "{root}"
                             "method": "initialize",
                             "params": {
                                 "protocolVersion": 1,
-                                "clientCapabilities": {},
+                                "clientCapabilities": {"elicitation": {"form": {}}},
                             },
                         }
                     )

@@ -85,6 +85,8 @@ class FakeTelegram(Telegram):
             self.counter += 1
             self.messages[self.counter] = dict(body)
             return self.receipt(self.counter)
+        if method == "editForumTopic":
+            return True
         if method.startswith("edit"):
             mid = body["message_id"]
             msg = self.messages[mid]

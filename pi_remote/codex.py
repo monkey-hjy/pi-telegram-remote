@@ -418,6 +418,21 @@ class Codex:
             self._summary_filter.reset()
             self._enqueue({"type": "turn_start", "_received": time.monotonic()})
             return
+        if method == "turn/plan/updated":
+            if self.active_turn_id and params.get("turnId") == self.active_turn_id:
+                self._enqueue({"type": "task_plan", "steps": params.get("plan")}, drop_if_full=True)
+            return
+        if method in ("item/started", "item/completed"):
+            if params.get("turnId") and self.active_turn_id and params["turnId"] != self.active_turn_id:
+                return
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") == "collabAgentToolCall":
+                states = item.get("agentsStates")
+                if isinstance(states, dict):
+                    for key, value in list(states.items())[:32]:
+                        if isinstance(value, dict):
+                            self._enqueue({"type": "subtask", "key": key,
+                                           "state": value.get("status")}, drop_if_full=True)
         if method == "item/started":
             self._on_item_started(params)
             return

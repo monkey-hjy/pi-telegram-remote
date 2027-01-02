@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import suppress
 
 from .backend import CLAUDE_CAPABILITIES, QuestionRequests, question_text, tool_question
@@ -59,6 +60,8 @@ class Claude:
         self._active = False
         self._aborting = False
         self._background_stopped = False
+        self._steer_id = None
+        self._steer_timer = None
         self._answer = []
         self._assistant_id = None
         self._turn_messages = set()
@@ -93,7 +96,7 @@ class Claude:
             config.claude, "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
-            "--verbose", "--include-partial-messages",
+            "--verbose", "--include-partial-messages", "--replay-user-messages",
             "--permission-mode", config.claude_permission_mode,
             # Route dialogs to can_use_tool without changing native permissions.
             "--permission-prompt-tool", "stdio",
@@ -248,6 +251,7 @@ class Claude:
             log.warning("Claude 输出流中断：%s", type(exc).__name__)
         finally:
             self.dead = True
+            self._clear_steer()
             self._questions.clear()
             for future in self._pending.values():
                 if not future.done():
@@ -272,6 +276,12 @@ class Claude:
         if kind == "system":
             subtype = msg.get("subtype")
             task_id = msg.get("task_id")
+            if (isinstance(task_id, str) and task_id and subtype in
+                    ("task_started", "task_updated", "task_notification", "task_progress")):
+                patch = msg.get("patch") or {}
+                self.events.put_nowait({"type": "subtask", "key": task_id,
+                    "label": msg.get("description"), "state": msg.get("status") or
+                    (patch.get("status") if isinstance(patch, dict) else None) or "running"})
             if subtype == "init":
                 # A native background notification can start another query without
                 # any user input. Its result still belongs to the current run.
@@ -369,6 +379,10 @@ class Claude:
                     self._tools[tool_id] = {"event": tool, "start": time.monotonic(), "done": False}
                     self.events.put_nowait({"type": "tool_execution_start", **tool})
         elif kind == "user":
+            if (self._steer_id and msg.get("uuid") == self._steer_id
+                    and msg.get("session_id", self.session_id) == self.session_id):
+                self._clear_steer()
+                self.events.put_nowait({"type": "supplement", "state": "引擎已接收"})
             for block in (msg.get("message") or {}).get("content", []):
                 if not isinstance(block, dict) or block.get("type") != "tool_result":
                     continue
@@ -417,6 +431,14 @@ class Claude:
             self._reported_messages = len(self._turn_messages)
             self._query_running = False
             self._have_result = True
+            if self._steer_id and not (failed or interrupted or self._aborting):
+                # Claude may return the first result before reading a supplement.
+                # Keep the run open until the echoed UUID and the following result.
+                self._query_running = True
+                if not self._steer_timer:
+                    self._steer_timer = asyncio.get_running_loop().call_later(30, self._steer_unknown)
+                self.events.put_nowait({"type": "message_end", "message": message})
+                return
             tool_results = sum(t["done"] for t in self._tools.values())
             # Record protocol boundaries, never prompts, tool arguments or credentials.
             log.info(
@@ -431,7 +453,21 @@ class Claude:
             else:
                 self._settle_if_idle()
 
+    def _clear_steer(self):
+        self._steer_id = None
+        if self._steer_timer:
+            self._steer_timer.cancel()
+            self._steer_timer = None
+
+    def _steer_unknown(self):
+        if self._steer_id and self._active:
+            self._clear_steer()
+            self.dead = True
+            self._active = False
+            self.events.put_nowait({"type": "disconnected"})
+
     def _settle(self, *, aborted):
+        self._clear_steer()
         self.events.put_nowait({
             "type": "agent_settled", "aborted": aborted, "turns": self._result_turns,
         })
@@ -614,7 +650,12 @@ class Claude:
         self.session_name = name
 
     async def steer(self, text: str):
-        raise Refused("Claude 当前不支持中途插话，请将消息加入队列。")
+        if not self._active or not self._query_running or self._aborting or self._steer_id or self.dead:
+            raise Refused("当前轮次已结束或仍在等待上条补充指令的回执。")
+        self._steer_id = str(uuid.uuid4())
+        await self._send({"type": "user", "uuid": self._steer_id,
+                          "message": {"role": "user", "content": text}})
+        return "已提交，等待 Claude 回执"
 
     async def abort(self):
         if not self._active:
@@ -687,6 +728,7 @@ class Claude:
         return {"handled": False}
 
     async def close(self):
+        self._clear_steer()
         self._active = False
         self._questions.clear()
         if self._context_task:
