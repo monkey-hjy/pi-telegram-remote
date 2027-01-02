@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from inspect import iscoroutine
 
 from .backend import question_text
+from .config import Refused
 from .text import clean, short_target
 from .ui import Button, paginate
 
@@ -42,6 +43,7 @@ class _Request:
     deadline: float
     mid: int = 0
     reply_mid: int = 0
+    receipt: str = ""
     answers: list[list[str]] = field(default_factory=list)
     selected: set[int] = field(default_factory=set)
     page: int = 0
@@ -239,6 +241,7 @@ class QuestionInbox:
             self.bridge.ui.forget(req.mid)
         if valid and not await _write(req.respond, answers):
             note = "问答已关闭，投递未确认，请核实。不会重复提交。"
+        req.receipt = note
         if req.mid:
             await self._notice(_TITLE + note, req.mid)
         return True
@@ -411,6 +414,42 @@ class QuestionInbox:
         else:
             await self._answer(req, [text])
         return True
+
+    def web_cards(self):
+        cards = []
+        for req in self._pending:
+            if (req.mid and req.run_id == self._run_id() and time.monotonic() < req.deadline
+                    and _valid(req.valid) and len(req.answers) < len(req.questions)):
+                q = req.current
+                cards.append(dict(id=req.mid, index=len(req.answers), total=len(req.questions),
+                                  text=q.text, choices=[caption for _, caption in q.options],
+                                  multiple=q.multiple, free=q.free_text, selected=sorted(req.selected)))
+        return cards
+
+    async def web_answer(self, data):
+        # Caller holds this topic's lock and already validated the run ticket.
+        req = self._find(data.get("id"))
+        if (not req or req.mid != data.get("id") or type(data.get("index")) is not int
+                or len(req.answers) != data["index"] or await self._settle(req)):
+            raise Refused(_STALE)
+        if data.get("cancel") is True:
+            await self._settle(req, cancel=_CANCEL)
+            return req.receipt
+        q = req.current
+        text = data.get("text")
+        indices = data.get("choices")
+        if q.free_text and isinstance(text, str) and text.strip() and not indices:
+            if len(text) > 4000 or clean(text) != text:
+                raise Refused("回答过长或含敏感信息。")
+            values = [text.strip()]
+        elif (not text and isinstance(indices, list) and indices and (q.multiple or len(indices) == 1)
+              and all(type(i) is int and 0 <= i < len(q.options) for i in indices)
+              and len(set(indices)) == len(indices)):
+            values = [q.options[i][0] for i in sorted(indices)]
+        else:
+            raise Refused("请按当前问题允许的方式回答。")
+        await self._answer(req, values)
+        return req.receipt or "已记录，请回答下一题。"
 
     async def expire(self):
         if self._pending:

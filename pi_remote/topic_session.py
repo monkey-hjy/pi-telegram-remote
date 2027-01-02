@@ -63,6 +63,8 @@ class TopicSession(Bridge):
         self.selected_name, self.selected = project.name, True
         self.db.set("project_root", str(project.root))
         if prior is not self.backend:
+            if not self.link or self.link.get("sid") != self.sid:
+                self.transcript.clear()
             self.last_result = None
             self.db.set("last_result", None)
         if self.thread:
@@ -311,6 +313,17 @@ class TopicSession(Bridge):
 
     async def command(self, cmd, cmd_arg, text):
         center = self.hub.center(self.active_chat)
+        if cmd == "app":
+            if self.hub.web:
+                menu = await self.tg.call("getChatMenuButton", chat_id=self.active_chat)
+                if isinstance(menu, dict) and menu.get("type") == "web_app":
+                    app = menu.get("web_app")
+                    if isinstance(app, dict) and str(app.get("url", "")).startswith("https://"):
+                        return await self.tg.call(
+                            "sendMessage", chat_id=self.active_chat, text="Pi Remote · 对话中心",
+                            reply_markup={"inline_keyboard": [[{"text": "打开对话中心", "web_app": app}]]},
+                        )
+            return await center.entry(self.thread)
         if cmd == "start":
             return await center.entry(self.thread)
         if center.dedicated and self.thread in (0, center.dedicated) and cmd not in ("topics", "release"):

@@ -413,6 +413,15 @@ class Center:
             ],
         )
 
+    @staticmethod
+    def bind_project(target, p, agent, name):
+        target.cfg = replace(target.cfg, projects={**target.cfg.projects, p.name: p})
+        target.project, target.backend_name = p, agent
+        target.selected_name, target.selected, target._prepared = p.name, True, True
+        target.record_name(name)
+        for key, value in (("project_root", str(p.root)), ("backend", agent), ("project", p.name)):
+            target.db.set(key, value)
+
     async def bind(self, thread, project, agent, name):
         p = await asyncio.to_thread(workspaces.revalidate, self.cfg, project)
         b = self._button
@@ -434,12 +443,7 @@ class Center:
         async with target.lock:
             if target.backend or target.selected_name or target.run:
                 raise Refused("话题已被使用，没有覆盖原设置。")
-            target.cfg = replace(target.cfg, projects={**target.cfg.projects, p.name: p})
-            target.project, target.backend_name = p, agent
-            target.selected_name, target.selected, target._prepared = p.name, True, True
-            target.record_name(name)
-            for key, value in (("project_root", str(p.root)), ("backend", agent), ("project", p.name)):
-                target.db.set(key, value)
+            self.bind_project(target, p, agent, name)
             await target.home(note=f"{name} · {backend_label(agent)}\n直接在这里发任务。")
         await self.panel(thread, f"已创建「{name}」。", [[b("进入对话", "url", tid)]])
 

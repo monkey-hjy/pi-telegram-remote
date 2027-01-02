@@ -64,6 +64,7 @@ READONLY_TOOLS = {
 BRIDGE_COMMANDS = {
     "start",
     "center",
+    "app",
     "title",
     "timeline",
     "menu",
@@ -222,6 +223,14 @@ class Run:
             self.milestone_index[key] = len(self.milestones) - 1
 
 
+class QueuedText(str):
+    """Identity survives simultaneous identical pending inputs."""
+    def __new__(cls, text):
+        value = super().__new__(cls, text)
+        value.ref = secrets.token_hex(12)
+        return value
+
+
 class Bridge:
     def __init__(
         self,
@@ -281,6 +290,7 @@ class Bridge:
         self.compact_task = None
         self.input = None
         self.queue = deque()
+        self.transcript = deque(maxlen=80)
         self.deferred = {}
         self.simple = state.get("simple", False)
         self.tg.simple = self.simple
@@ -1430,15 +1440,7 @@ class Bridge:
                     raise Refused("补充指令已失效，未作为新任务发送。")
                 if text.startswith("/"):
                     return await self.tg.card("已取消补充。请单独发送命令。")
-                try:
-                    receipt = await self.backend.steer(text)
-                except (Refused, OSError):
-                    self.run.activity.supplement = "未确认，不重发"
-                    raise Refused("补充指令未确认，请核实原任务，不会自动重发。") from None
-                note = receipt if isinstance(receipt, str) else "引擎已接收"
-                self.run.activity.supplement = note
-                self.run.add_milestone("↪ 补充指令 · " + note)
-                await self.maybe_refresh_run(self.run, force=True)
+                note = await self.supplement(text)
                 return await self.tg.card(note)
             if await self.questions.on_message(msg, text):
                 return
@@ -1447,6 +1449,8 @@ class Bridge:
                 commands = {"menu": "查看当前项目、任务状态和操作", "new": "选择项目，打开新会话"}
                 if set(self.cfg.backends) - {"claude"}:
                     commands["history"] = "查找并接续历史任务（不含 Claude）"
+                if getattr(getattr(self, "hub", None), "web", None):
+                    commands["app"] = "打开网页对话中心"
                 if hasattr(self, "hub"):
                     commands.update(center="打开对话中心，跨话题查看进度", title="修改当前对话名称")
                 commands.update({
@@ -1590,7 +1594,7 @@ class Bridge:
         if self.run:
             if self.run.stopping or len(self.queue) >= QUEUE_LIMIT:
                 raise Refused("任务正在停止或等待队列已满。")
-            self.queue.append(text)
+            self.queue.append(QueuedText(text))
             await self.maybe_refresh_run(self.run)
             return await self.tg.card(
                 f"排在当前任务之后：第 {len(self.queue)} 条。"
@@ -1701,6 +1705,25 @@ class Bridge:
         with suppress(TelegramError):
             await self.show_run(r)
 
+    def remember(self, who, text, receipt=""):
+        # Volatile only. Never copy question requests, replies or raw tool events.
+        if getattr(getattr(self, "hub", None), "web", None) and text:
+            self.transcript.append(dict(who=who, text=clean(text)[:24000],
+                                        at=time.time(), receipt=brief(receipt, 90)))
+
+    async def supplement(self, text):
+        try:
+            receipt = await self.backend.steer(text)
+        except (Refused, OSError):
+            self.run.activity.supplement = "未确认，不重发"
+            raise Refused("补充指令未确认，请核实原任务，不会自动重发。") from None
+        note = receipt if isinstance(receipt, str) else "引擎已接收"
+        self.run.activity.supplement = note
+        self.run.add_milestone("↪ 补充指令 · " + note)
+        self.remember("steer", text, note)
+        await self.maybe_refresh_run(self.run, force=True)
+        return note
+
     async def start_job(self, text):
         await self.ensure()
         settings, self.deferred = self.deferred, {}
@@ -1750,6 +1773,7 @@ class Bridge:
                 self.ui.forget(r.card)
                 await self.retire(r.id, r.card, "delete")
             raise
+        self.remember("user", text, "已提交" if response.get("pending_id") else "请求已接收")
         if response.get("pending_id"):
             r.pending_prompt = response["pending_id"]
             r.prompt_deadline = time.monotonic() + 12
@@ -1890,6 +1914,8 @@ class Bridge:
                         await self.maybe_refresh_run(r)
                     elif kind == "supplement":
                         r.activity.supplement = brief(e.get("state", ""), 40)
+                        if self.transcript and self.transcript[-1]["who"] == "steer":
+                            self.transcript[-1]["receipt"] = r.activity.supplement
                         r.dirty = True
                         await self.maybe_refresh_run(r)
                     elif kind == "turn_start":
@@ -2348,6 +2374,7 @@ class Bridge:
             await self.retire(r.id, r.card, "delete")
         finally:
             if self.run is r:
+                self.remember("agent", r.answer or r.error or status, status)
                 self.run = None
                 self.last_activity = time.monotonic()
                 self.last_result = (status, r.title, int(self.last_activity - r.start), time.time())

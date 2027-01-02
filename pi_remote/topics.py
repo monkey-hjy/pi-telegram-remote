@@ -30,6 +30,7 @@ class TopicHub:
         self.dashboards = {}
         self.lanes = {}
         self.tasks = set()
+        self.web = None
 
     def session(self, chat, thread):
         key = (chat, thread)
@@ -212,6 +213,8 @@ class TopicHub:
             self.username = me.get("username") or ""
             try:
                 await self._recover()
+                from .web_gateway import start
+                self.web = await start(self)
                 ready = False
                 delay = 1
                 while True:
@@ -235,4 +238,6 @@ class TopicHub:
                         await asyncio.sleep(max(delay, min(e.retry, 60)))
                         delay = min(30, delay * 2)
             finally:
+                if self.web:
+                    await self.web.close()
                 await self.shutdown()

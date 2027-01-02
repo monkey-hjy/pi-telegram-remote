@@ -6,6 +6,10 @@ Run a coding agent on a Mac or Linux host and control it from a private Telegram
 
 **Use a dedicated non-root account and a disposable project first.** The project path sets the working directory. The agent can perform actions allowed by its CLI and OS account. Conversations and queues are routed separately, but allowed users share host access, projects and native CLI history. Use one personal ID unless everyone is trusted with the same access.
 
+## Telegram Mini App
+
+An optional authenticated HTTPS workspace opens from the private chat menu or `/app`. Pick an engine and project to browse the five most recently updated conversations or bind a new private topic. The WebView and Telegram share one poller, project leases, execution events, question inbox, bounded queue, steering and stop operations. Use the question card for answers. The WebView retains at most 80 filtered messages per topic in memory for this process, capped at 24,000 characters per message. Web inputs are not echoed into Telegram. Older Telegram messages stay in the original chat. See the [deployment and rollback guide](docs/topic-replay.md).
+
 ## Quick start from source
 
 You need Python 3.11 or later, outbound access to Telegram and the chosen model service, and one working agent CLI under the service account. The bridge uses the Python standard library at runtime and polls Telegram without opening an inbound port. Run these commands from the source directory. The examples use Python 3.12.

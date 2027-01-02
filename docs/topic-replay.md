@@ -56,3 +56,19 @@ git diff --check
 `python -m unittest -v tests.test_center tests.test_progress_protocols` 使用合成更新及原生协议事件检查私聊隔离、错话题、重放、旧按钮、分页、定向回答、操作记录、Agy 表单和多请求结束顺序。配有 Playwright 和 Chrome 的开发机可执行 `node scripts/check_center.cjs` 进行离线 Widget 回放。真实 CLI 回环测试还覆盖 Claude 补充指令在同一任务内收到后续结果。Agy 的真实握手与模拟表单测试分开记录。
 
 在专用测试 Bot 中使用 `/start`、`/center plain`、`/center setup`，核对侧栏跳转、置顶、文字回答和 `/timeline`。客户端呈现、推送和账号能力需单独核实。回退时保留 SQLite 的最新消费位置，停服后将新检出移至保留目录，旧检出恢复到 systemd 工作目录，启动后只验本次 InvocationID 下的就绪记录。若已经消费新消息，请勿恢复备份覆盖数据库。
+
+## Mini App 发布与回退
+
+网页是可选入口。Linux 使用 Nginx 的 SCGI 模块和独立 HTTPS 主机，Bot 保持单进程轮询。示例配置适用于 tgbot 开头的四段式 DNS 名称和名为 pi-telegram-remote 的 Certbot 证书。请按实际环境在开发检出收紧主机匹配并核对 Nginx 用户组。静态资源随 Python 包分发。只有白名单私聊通过官方签名校验后才能看到项目。
+
+1. 运行 `python3.12 -B -m unittest -v tests.test_miniapp`，再按上文执行完整门禁。在有 Playwright 的机器运行 `node scripts/check_miniapp.cjs` 及 `WEBKIT=1 node scripts/check_miniapp.cjs`。后者使用本机安装的 Playwright WebKit。回放用临时数据库、合成启动数据和假 CLI，覆盖网页到真实 Unix 套接字的交互，不会向 Telegram 发消息。
+2. 在独立 Git 检出确认远端 SHA、原服务工作目录、配置与状态权限，执行 `doctor`。部署文件应链接到已推送的独立发布检出。`deploy/miniapp.service.conf` 为 systemd drop-in，`deploy/miniapp.nginx.conf` 为独立的 Nginx http 级配置，`deploy/miniapp-renew` 为证书续期钩子。默认未设置 `PI_REMOTE_MINIAPP_SOCKET` 时不开启网页服务。Nginx 须具备套接字组访问权限。示例使用有权设置套接字组的服务账号。
+3. 切换时核对全部空闲、备份状态并保留旧检出。`nginx -t` 通过后平滑重载。检查 systemd 新启动周期、Bot 轮询就绪和本机网页接口日志，核对 HTTPS 证书、静态资源与未登录 API 拒绝结果。切勿用线上 Bot 回放测试消息。
+4. 在发布检出用服务的配置和解释器执行下列命令。菜单只修改白名单私聊，不改 Bot 全局菜单。已有自定义菜单时会拒绝覆盖。
+
+```sh
+python3 -B -m pi_remote.web_menu enable --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"
+python3 -B -m pi_remote.web_menu verify --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"
+```
+
+回退先在新检出运行 `python3 -B -m pi_remote.web_menu restore --config "$PI_REMOTE_CONFIG" --url "$MINIAPP_URL"` 恢复默认私聊菜单。确认空闲后停服，撤销本次建立的三个配置链接，运行 `nginx -t && systemctl reload nginx`，将服务工作目录切回保留的旧检出，执行 `systemctl daemon-reload` 和 `systemctl start pi-telegram-remote`，复核新启动周期和轮询。保留最新状态库及 offset，不用旧快照覆盖已消费消息。

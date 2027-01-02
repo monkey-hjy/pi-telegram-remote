@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pi Remote · 对话中心</title>
+<link rel="stylesheet" href="/app.css">
+<script src="https://telegram.org/js/telegram-web-app.js?65" defer></script>
+<script defer src="/app.js"></script>
+</head>
+<body>
+
+<svg id="paper" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<pattern id="pattern" width="360" height="355" patternUnits="userSpaceOnUse" patternTransform="rotate(-12) scale(1.05)">
+<g stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <path d="M20 46 60 32 42 70l-7-17-15-7zm15 7 25-21M27 65l-4 3m9 2-8 7M115 19v8m-4-4h8M106 90l3 7 7 3-7 2-3 8-3-8-7-2 7-3z"/>
+  <g transform="translate(161 43) rotate(12)"><rect width="36" height="27" rx="7"/><path d="M18 0v-6m-4 20v3m9-3v3M0 9h-4v11h4m36 0h4V9h-4"/><circle cx="18" cy="-9" r="2"/></g>
+  <path d="M274 34c-12-19-25 1-16 9l14 14 15-13c12-10-3-29-13-10zM238 90l10-3m-6-3 3 10M309 118q11-12 20-1t-1 21l-1 8-8-5q-20 0-10-23zm5 6h.5m5 2h.5m5 2h.5"/>
+  <g transform="translate(30 158) rotate(-16)"><path d="m0 0 7-6 12 22-20 13zM4 4l3 6-4 2m12-21q17-2 18-17M22-4l6-6m-8 31q13 6 22-3"/></g>
+  <path d="m143 133-12 9 12 12m21-21 11 9-11 12m-6-27-10 33m87-10 5 12 13 1-10 9 3 13-11-7-12 7 4-14-9-9 12-1zM69 209v13m-6-6h13m210 4 8 2m-3-5-3 8"/>
+  <g transform="translate(106 241) rotate(25)"><path d="M1 21H0a10 10 0 0 1 1-20 13 13 0 0 1 25 1 9.5 9.5 0 0 1 0 19zM10 10l5-5 5 5m-5-5v11"/></g>
+  <g transform="translate(198 245) rotate(-8)"><rect width="32" height="25" rx="4"/><path d="m1 4 15 11 15-11M1 22l9-10m12 0 9 10"/></g>
+  <path d="M310 270q3 12 14 14-11 2-14 14-2-12-14-14 12-2 14-14zM27 298l9 2-2 9m18-4-9-2 2-9m132 24v12m-6-6h12M249 312a10 10 0 1 0 13 13 10 10 0 0 1-13-13z"/>
+  <circle cx="82" cy="296" r="3"/><circle cx="338" cy="47" r="3"/><circle cx="200" cy="197" r="3"/><circle cx="29" cy="223" r="3"/>
+</g>
+</pattern></defs><rect width="100%" height="100%" fill="url(#pattern)"/>
+</svg>
+<div id="stage">
+  <header id="bar">
+    <div class="line">
+      <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="#2baceb"/><path fill="white" d="M6.3 15.8c5-2.1 10-4.2 15.2-6.3 2.4-1 3.2-1.5 2.8 1.2l-2.1 12c-.3 1.7-1.1 1.7-2.3.9L14.6 20c-1.3-.8-1-1.3-.3-2l6.1-5.7c.6-.6.1-.8-.5-.4l-8.2 5.4c-.8.5-1.4.6-2.4.3l-3-.9c-.9-.3-.9-.6 0-.9Z"/></svg>
+      <span class="tg">Telegram</span><span class="hint">Mini App</span>
+    </div>
+    <div></div><div class="line tools" id="tools"></div>
+  </header>
+  <div id="app">
+    <aside id="sidebar">
+      <div class="brand"></div>
+      <h2>AGENTS</h2>
+      <nav id="tree" aria-label="Agent 和项目"></nav>
+      <div id="signature">
+        <svg viewBox="0 0 220 155" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="shell" x1=".3" y1=".1" x2=".65" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#ddeaFF"/></linearGradient>
+          <linearGradient id="pc" x1=".32" y1="0" x2=".6" y2="1"><stop stop-color="#87c8ff"/><stop offset="1" stop-color="#4599f2"/></linearGradient>
+        </defs>
+        <ellipse cx="105" cy="139" rx="84" ry="6.5" fill="#5b9cde" opacity=".16"/>
+        <g stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 110C38 111 40 94 30 90c-9-3-16 13 7 13 39 0 40-74 78-77s10 29 5 13c-4-15 23-21 39-21" stroke="#84b9f5" stroke-width="1.7" stroke-dasharray="4 5"/>
+          <path d="M159 20 203 5l-20 35-7-13z" fill="#58b1ff" stroke="#3485df" stroke-width="1.6"/>
+          <path d="m176 27 27-22-33 19-1 12z" fill="#ecfaff" stroke="#3485df" stroke-width="1.4"/>
+          <path d="m40 40 2 6 6 2-6 2-2 6-2-6-6-2 6-2zm136 24 2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#ffcb59" stroke="#f4af26"/>
+          <path d="M27 69v7m-3-3h6m126-26v7m-4-3h8m33 49v9m-4-5h8M63 19v7m-3-4h6" stroke="#83b6fa" stroke-width="2"/>
+          <g stroke="#225392" stroke-width="2.35">
+            <path d="M67 107q-18 11-15 25 1 8 15 6l46-1 13-23-16-10" fill="url(#shell)"/>
+            <g transform="rotate(-10 86 85)">
+              <path d="M86 55V43"/><circle cx="86" cy="39" r="5" fill="#5bb7ff"/>
+              <rect x="36" y="70" width="100" height="25" rx="11" fill="#52a7ff"/>
+              <rect x="43" y="52" width="86" height="62" rx="28" fill="url(#shell)"/>
+              <rect x="52" y="64" width="69" height="39" rx="18" fill="#123763"/>
+              <path d="M59 81q2-11 15-11" stroke="#42638a" stroke-width="3"/>
+              <path d="M74 80v7m26-7v7" stroke="#64edff" stroke-width="5.5"/>
+              <path d="M83 90q4 5 9 0" stroke="#a6f8ff" stroke-width="2.3"/>
+              <path d="M64 89h3m40 0h3" stroke="#ffacb1" stroke-width="3"/>
+            </g>
+            <path d="M74 133q1-10 10-11h13l4 13z" fill="url(#shell)"/>
+            <path d="M98 134l11-38q1-4 5-4h60q6 0 4 6l-11 37" fill="url(#pc)"/>
+            <path d="M86 134h83q0 6-6 6H91q-6 0-5-6z" fill="#bedaff"/>
+            <path d="m133 109 5 5-7 5m10-1h6" stroke="white" stroke-width="3"/>
+          </g>
+        </g>
+        </svg>
+        <span>Telegram · 私聊工作区</span>
+      </div>
+    </aside>
+    <main id="main"><div class="blank"><h3>Pi Remote</h3><p>请从 Telegram 私聊菜单打开</p></div></main><div id="notice" role="status" hidden></div>
+    <div id="overlay" hidden><section id="sheet" aria-labelledby="sheet-title" role="dialog" aria-modal="true" tabindex="-1"></section></div>
+    </div>
+</div>
+</body>
+</html>
