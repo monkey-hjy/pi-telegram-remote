@@ -14,6 +14,7 @@ from .backend import backend_label
 from .config import Refused
 from .dialogs import Dialogs
 from .dashboard import _STATUS, _pinned_label
+from .topic_titles import topic_title
 from .telegram import TelegramError, _private_chat_id, _valid_id, _valid_text
 from .text import brief, short_title
 from .ui import paginate
@@ -389,8 +390,19 @@ class Center:
             rows,
         )
 
-    async def create(self, thread, name):
+    def unbound(self, thread):
+        """Only a genuine unconfigured work topic may be bound in place."""
+        if not self.native or not _valid_id(thread) or thread == self.dedicated:
+            return None
+        s = self.hub.sessions.get((self.chat, thread))
+        if not s or s.selected or s.selected_name or s.link or s.lease or s.backend or s.run:
+            return None
+        return s
+
+    async def create(self, thread, name, *, agent=None, project=None):
         _title(name)
+        if self.native and agent and project:
+            name = topic_title(agent, project, name, "idle")
         try:
             result = await self.tg(thread).call("createForumTopic", chat_id=self.chat, name=name)
         except TelegramError as exc:
@@ -456,13 +468,18 @@ class Center:
         )
 
     @staticmethod
-    def bind_project(target, p, agent, name):
+    def bind_project(target, p, agent, name, *, created=True):
         target.cfg = replace(target.cfg, projects={**target.cfg.projects, p.name: p})
         target.project, target.backend_name = p, agent
         target.selected_name, target.selected, target._prepared = p.name, True, True
         target.record_name(name)
         for key, value in (("project_root", str(p.root)), ("backend", agent), ("project", p.name)):
             target.db.set(key, value)
+        center = target.hub.center(target.active_chat)
+        if center.native:
+            center.dialogs.remember(target)
+            initial = topic_title(agent, p.name, name, "idle") if created else None
+            target.hub.titles.watch(target, initial=initial)
 
     async def bind(self, thread, project, agent, name):
         p = await asyncio.to_thread(workspaces.revalidate, self.cfg, project)

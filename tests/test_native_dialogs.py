@@ -161,7 +161,9 @@ class DialogReplay(unittest.IsolatedAsyncioTestCase):
     async def test_queue_promote_cancel_and_no_caption_commands(self):
         s = self.bind()
         await self.send("先做原任务",21)
-        mid = await self.send(upload(False,caption="/stop"),21)
+        mid = s.run.card
+        await self.send(upload(False,caption="/stop"),21)
+        await self.tap(mid, "排队", 21)
         self.assertFalse(self.tg.downloads)
         self.assertFalse(s.run.stopping)
         await self.tap(mid,"取消第 1",21)
@@ -174,9 +176,10 @@ class DialogReplay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.downloads,["photo-id"])
         self.assertFalse(s.queue)
         self.assertEqual(len([a for k,a in s.pi.calls if k=="steer" and a.get("images")]),1)
-        confirm=await self.tap(s.run.card,"停止",21)
+        await self.tap(mid,"停止",21)
+        self.assertEqual(mid, s.run.card)
         self.assertFalse(s.run.stopping)
-        await self.tap(confirm,"确认停止",21)
+        await self.tap(mid,"确认停止",21)
         self.assertTrue(s.run.stopping)
         await s.finish("已停止")
         self.assertFalse(list(self.project.root.glob(".pi-input-*")))

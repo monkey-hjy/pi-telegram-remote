@@ -4,9 +4,12 @@ import asyncio
 import logging
 from collections import deque
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
-from .center import Center, widget_owner
+from . import workspaces
+from .center import Center, _title, widget_owner
+from .dialogs import project_identity
+from .topic_titles import TopicTitles
 from .attachments import media
 from .bridge import parse_command
 from .config import Refused
@@ -15,6 +18,16 @@ from .telegram import TelegramError, private_route
 from .topic_session import TopicSession
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, repr=False)
+class _Input:
+    session: TopicSession
+    text: str
+    guard: tuple
+    identity: str | None
+    first: bool
+    binding: tuple | None
 
 
 class TopicHub:
@@ -32,6 +45,7 @@ class TopicHub:
         self.lanes = {}
         self.tasks = set()
         self.web = None
+        self.titles = TopicTitles(self)
 
     def session(self, chat, thread):
         key = (chat, thread)
@@ -79,15 +93,23 @@ class TopicHub:
             thread = self.center(chat).saved.get("thread", 0)
             cmd, arg, target = None, "", "center"
         else:
-            route = private_route(update, self.cfg.allowlist)
+            message = update.get("message")
+            event = None
+            if isinstance(message, dict):
+                event = next((k for k in ("forum_topic_edited", "forum_topic_created") if k in message), None)
+            route = private_route(update, self.cfg.allowlist, topic_event=event)
             if not route:
                 return
             chat, thread = route
+            if event:
+                if self.center(chat).native and thread != self.center(chat).dedicated:
+                    self._enqueue((chat, thread), (thread, update, "topic-event", event))
+                return
             cb = update.get("callback_query")
             msg = update.get("message")
             cmd, arg = (None, "") if cb or media(msg) else parse_command(msg["text"].strip(), self.username)
             if (not cb and self.center(chat).native and cmd in ("start", "app", "new", "projects")):
-                cmd, arg = "center", "new" if cmd == "new" else ""
+                cmd, arg = "center", cmd if cmd in ("new", "projects") else ""
             target = thread
             if cmd in ("tasks", "monitor") or (cb and cb["data"].startswith("dash:")):
                 target = None
@@ -97,11 +119,57 @@ class TopicHub:
         # No CLI waits on the overview lane, and vice versa.
         self._enqueue((chat, target), (thread, update, cmd, arg))
 
-    def first_task(self, session, text):
-        # The caller just bound a new topic under its lock, with explicit confirmation.
-        # Enter its FIFO before the first await. Never hold the navigation lock for a download.
+    def first_task(self, session, text, *, identity=None):
+        """Submit to the newly created topic before releasing its lock."""
+        self._confirmed(session, text, session.delivery_guard(), identity, first=True)
+
+    def bind_here(self, session, project, agent, title, text, *, identity):
+        """A user-created topic is already the conversation. Never create a second one."""
+        self._confirmed(session, text, session.delivery_guard(), identity, first=True,
+                        binding=(project, agent, title))
+
+    def continue_task(self, session, text, expected, *, identity):
+        self._confirmed(session, text, expected, identity)
+
+    def _confirmed(self, session, text, expected, identity, *, first=False, binding=None):
         route = (session.active_chat, session.thread)
-        self._enqueue(route, (session.thread, None, session, text))
+        if (session.hub is not self or self.sessions.get(route) is not session
+                or session.active_chat not in self.cfg.allowlist or not session.thread
+                or session.delivery_guard() != expected):
+            raise Refused("对话已变化，未发送。")
+        item = _Input(session, text, expected, identity, first, binding)
+        self._enqueue(route, (session.thread, None, item, None))
+
+    async def _deliver(self, chat, thread, item):
+        center = self.center(chat)
+        s = self.sessions.get((chat, thread))
+        if not center.native or not s or s is not item.session or thread == center.dedicated:
+            raise Refused("目标话题已变化，未发送。")
+        async with s.lock:
+            await s.prepare()
+            if (s.delivery_guard() != item.guard or s.input or s.compacting or center.installing
+                    or (item.first and (s.backend or s.run or s.link))):
+                raise Refused("话题或任务状态已变化，请重新选择。未自动重发。")
+            project = item.binding[0] if item.binding else s.project
+            if not item.binding and (not s.selected or not s.selected_name):
+                raise Refused("项目已失效，未发送。")
+            current = await asyncio.to_thread(workspaces.revalidate, self.cfg, project)
+            if item.identity is not None:
+                try:
+                    matches = await asyncio.to_thread(project_identity, current) == item.identity
+                except OSError:
+                    matches = False
+                if not matches:
+                    raise Refused("项目目录已变化，未发送。")
+            if item.binding:
+                _, agent, title = item.binding
+                if (center.unbound(thread) is not s or agent not in self.cfg.backends
+                        or self.db.busy(current.root)):
+                    raise Refused("话题已绑定或目录正被占用，未发送。")
+                center.bind_project(s, current, agent, title, created=False)
+            if not s.timer:
+                s.timer = asyncio.create_task(s.tick())
+            await s.submit_task(item.text)
 
     def _enqueue(self, lane, request):
         if lane not in self.lanes:
@@ -123,16 +191,16 @@ class TopicHub:
                 thread, update, cmd, arg = queue.popleft()
                 try:
                     if update is None:
-                        session = self.sessions.get((chat, thread))
-                        if (session is None or session is not cmd or not thread
-                                or session.thread == self.center(chat).dedicated):
-                            raise Refused("新话题已变化，首条任务未发送。")
+                        await self._deliver(chat, thread, cmd)
+                    elif cmd == "topic-event":
+                        session = self.session(chat, thread)
+                        change = update["message"][arg]
                         async with session.lock:
-                            if not session.selected or session.backend or session.run or session.link:
-                                raise Refused("话题已被使用，首条任务未自动重发。")
-                            if not session.timer:
-                                session.timer = asyncio.create_task(session.tick())
-                            await session.start_job(arg)
+                            if arg == "forum_topic_edited":
+                                session.manual_title(change["name"])
+                            elif not change.get("is_name_implicit") and not session.selected_name:
+                                with suppress(Refused):
+                                    session.suggested_title = _title(change["name"])
                     elif (target in ("center", None) or cmd in ("start", "menu")) and self.center(chat).single_entry:
                         if "widget_query" in update:
                             await self.tg.call("answerWidgetQuery", widget_query_id=update["widget_query"]["id"],
@@ -255,6 +323,7 @@ class TopicHub:
             self.username = me.get("username") or ""
             try:
                 await self._recover()
+                self._spawn(self.titles.run())
                 from .web_gateway import start
                 self.web = await start(self)
                 ready = False

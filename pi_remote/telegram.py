@@ -57,7 +57,7 @@ def _message_thread(msg):
     return thread
 
 
-def private_route(update, allowlist) -> tuple[int, int] | None:
+def private_route(update, allowlist, *, topic_event=None) -> tuple[int, int] | None:
     """Return (chat, topic) for a private text or click; topic 0 is unthreaded."""
     if not isinstance(update, dict) or not allowlist:
         return None
@@ -80,7 +80,15 @@ def private_route(update, allowlist) -> tuple[int, int] | None:
         msg = update.get("message")
         if not isinstance(msg, dict):
             return None
-        if media(msg):
+        if topic_event:
+            if topic_event not in ("forum_topic_edited", "forum_topic_created"):
+                return None
+            edit = msg.get(topic_event)
+            if (not isinstance(edit, dict) or not _valid_text(edit.get("name"), max_bytes=512)
+                    or "text" in msg or media(msg) or not _valid_id(msg.get("message_thread_id"))
+                    or not _valid_id(msg.get("message_id"))):
+                return None
+        elif media(msg):
             if ("text" in msg or ("photo" in msg and "document" in msg)
                     or not _valid_id(msg.get("message_id"))):
                 return None
@@ -275,7 +283,7 @@ class Telegram:
             try:
                 return await asyncio.to_thread(self._post, method, payload)
             except TelegramError as e:
-                if e.code == 429 and attempt == 0 and 0 < e.retry <= 20:
+                if e.code == 429 and method != "editForumTopic" and attempt == 0 and 0 < e.retry <= 20:
                     await asyncio.sleep(e.retry)
                     continue
                 raise

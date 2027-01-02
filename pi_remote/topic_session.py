@@ -2,14 +2,16 @@
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
 from . import workspaces
 from .center import _title
+from .backend import model_label
 from .bridge import Bridge
 from .config import Refused
-from .dashboard import TaskView
+from .dashboard import TaskView, _STATUS
 from .telegram import TelegramError
 from .text import brief
 from .ui import Button as B, paginate
@@ -26,9 +28,12 @@ class TopicSession(Bridge):
         self.selected_name = state.get("project")
         self.selected = not thread and not self.selected_name
         self.topic_name = state.get("topic_name", "")
+        self.title_paused = state.get("title_paused") is True
         self.touched = state.get("touched", 0)
         self.result_note = ""
         self._prepared = False
+        self._settings_mid = None
+        self.suggested_title = ""
         self._preserve = False
         self.link = state.get("link")
         self.last_result = state.get("last_result")
@@ -38,6 +43,31 @@ class TopicSession(Bridge):
         self.touched = time.time()
         self.db.set("topic_name", name)
         self.db.set("touched", self.touched)
+
+    def delivery_guard(self):
+        """Logical destination, current lease incarnation and turn at confirmation time."""
+        link = self.link or {}
+        return (self.scope, self.epoch, self.backend_name, self.selected_name, self.topic_name,
+                self.db.get("project_root"), self.sid, link.get("state"), link.get("signature"),
+                self.run.id if self.run else None, bool(self.run and self.run.stopping),
+                self.last_result[3] if self.last_result else None, bool(self.compacting))
+
+    def manual_title(self, name):
+        # A user edit in the official client wins. Keep only a safe logical label.
+        self.title_paused = True
+        self.db.set("title_paused", True)
+        self.hub.titles.pause(self)
+        try:
+            label = _title(name)
+        except Refused:
+            label = "自定义话题"
+        self.record_name(label)
+
+    def remember_choice(self):
+        center = self.hub.center(self.active_chat)
+        if center.native and self.thread and self.selected and self.thread != center.dedicated:
+            center.dialogs.remember(self)
+            self.hub.titles.watch(self)
 
     async def _projects(self):
         extra = await asyncio.to_thread(workspaces.discover, self.base)
@@ -71,6 +101,7 @@ class TopicSession(Bridge):
             # Until the process exits cleanly this session cannot be resumed.
             self.link = {"state": "open", "backend": self.backend_name}
             self.db.set("link", self.link)
+            self.remember_choice()
 
     async def release(self, clean_exit=True, *, keep_lease=False):
         previous = self.backend
@@ -188,10 +219,67 @@ class TopicSession(Bridge):
         return [[B("查找子项目", "discover"), B("新建工作树", "trees")]]
 
     def more_actions(self):
+        if self.hub.center(self.active_chat).native:
+            return []
         return [[B("话题设置", "topics"), B("开启常驻监控", "monitor")]]
+
+    async def native_settings(self, mid=None, note=""):
+        """One user-requested settings card. Reading it never starts a backend."""
+        center = self.hub.center(self.active_chat)
+        if not self.thread or self.thread == center.dedicated:
+            return await center.entry(self.thread)
+        if not self.selected or not self.selected_name:
+            return await self.tg.card("这个话题还没有绑定项目。直接发文字、图片或文件，再选择 Agent 和项目。", mid=mid)
+        snap = self.snapshot()
+        label = brief(self.topic_name or "工作对话", 48)
+        lines = [f"本话题设置 · {label}", f"{snap.backend} / {brief(snap.project, 48)} · {_STATUS.get(snap.status, '待核实')}"]
+        idle = not self.run and not self.compacting
+        blocked = not self.backend and self.link and self.link.get("state") != "saved"
+        if self.backend:
+            model = model_label(self.info.get("model"))
+            lines.append("模型 · " + brief(model, 72))
+            if self.info.get("thinkingLevel"):
+                lines.append("推理 · " + brief(self.info["thinkingLevel"], 28))
+        elif blocked:
+            lines.append("上次连接未确认关闭，请先核对历史。")
+        elif self.link:
+            lines.append("已保存。继续发送前会核对原会话。")
+        else:
+            lines.append("发送第一条消息后启动 Agent。")
+        if self.title_paused:
+            lines.append("保留手动名称。发 /title 新名称 可恢复状态标题。")
+        else:
+            lines.append("发 /title 新名称 可更改标题。")
+        if note:
+            lines.extend(["", note])
+        rows = []
+        if not blocked and not self.compacting:
+            rows.append(self._model_choices())
+        if idle:
+            row = []
+            if self._backend_caps().supports_handoff or len(self.cfg.backends) > 1:
+                row.append(B("历史会话", "history"))
+            if self.backend:
+                row.append(B("释放目录", "release_check"))
+            elif self.link:
+                row.append(B("解除绑定", "unlink_check"))
+            if row:
+                rows.append(row)
+        rows.append([B("项目管理", "manage_projects"), B("更多设置", "more")])
+        rows.append([B("对话中心", "center"), B("收起", "dismiss_settings")])
+        sent = await self.panel("\n".join(lines), rows, mid)
+        previous = self._settings_mid
+        self._settings_mid = sent
+        if not mid and previous and previous != sent:
+            self.ui.forget(previous)
+            with suppress(TelegramError):
+                await self.tg.call("deleteMessage", message_id=previous)
+        return sent
 
     async def home(self, mid=None, note=""):
         center = self.hub.center(self.active_chat)
+        if center.native:
+            return await self.native_settings(mid, note)
         if center.single_entry:
             if note:
                 return await self.tg.card(note, mid=mid)
@@ -270,6 +358,25 @@ class TopicSession(Bridge):
         if center.dedicated and self.thread in (0, center.dedicated) and b.op not in (
                 "topics", "enable_topics", "release", "tasks", "monitor"):
             return await center.entry(self.thread)
+        if center.native and b.op in ("center", "manage_projects", "dismiss_settings"):
+            self.ui.forget(mid)
+            if mid and mid == self._settings_mid:
+                self._settings_mid = None
+                with suppress(TelegramError):
+                    await self.tg.call("deleteMessage", message_id=mid)
+            if b.op == "dismiss_settings":
+                return
+            return await center.entry(self.thread, "projects" if b.op == "manage_projects" else "")
+        if center.native and b.op in ("unlink_check", "unlink_saved"):
+            if self.run or self.backend or self.compacting or not self.link:
+                raise Refused("会话状态已变化，请重新打开设置。")
+            if b.op == "unlink_check":
+                return await self.panel(
+                    "解除已保存的会话绑定？后续消息将开启新上下文。原话题和记录保留。",
+                    [[B("取消", "home"), B("确认解除", "unlink_saved", self.delivery_guard(), "danger")]], mid)
+            if b.arg != self.delivery_guard():
+                raise Refused("会话状态已变化，未解除绑定。")
+            return await self.action(B("解除", "release"), mid)
         if b.op == "center":
             return await self.hub.center(self.active_chat).entry(self.thread)
         if b.op in ("tasks", "monitor"):
@@ -318,12 +425,14 @@ class TopicSession(Bridge):
 
     async def submit_task(self, text):
         center = self.hub.center(self.active_chat)
+        if center.native and (not self.selected or self.thread in (0, center.dedicated)):
+            return await center.entry(self.thread, pending=text)
+        result = await super().submit_task(text)
         if center.native:
-            if not self.selected or self.thread in (0, center.dedicated):
-                return await center.entry(self.thread, pending=text)
             self.touched = time.time()
             self.db.set("touched", self.touched)
-        return await super().submit_task(text)
+            self.remember_choice()
+        return result
 
     async def command(self, cmd, cmd_arg, text):
         center = self.hub.center(self.active_chat)
@@ -339,6 +448,12 @@ class TopicSession(Bridge):
             if not self.thread:
                 raise Refused("请进入要改名的话题，发送 /title 新名称。")
             name = _title(cmd_arg)
+            if center.native and self.selected and self.selected_name:
+                self.record_name(name)
+                self.title_paused = False
+                self.db.set("title_paused", False)
+                self.hub.titles.watch(self)
+                return await self.tg.card("对话名称已保存，侧栏将随状态更新。")
             ok = await self.tg.call("editForumTopic", chat_id=self.active_chat,
                                     message_thread_id=self.thread, name=name)
             if ok is not True:

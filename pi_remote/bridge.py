@@ -180,7 +180,12 @@ class Run:
     usage_baseline: dict = field(default_factory=dict)
     quota: dict | None = None
     inputs: attachments.Inputs = field(default_factory=attachments.Inputs, repr=False)
-    queue_card: int = 0
+    queue_card: int = 0  # Legacy /queue panel outside native-dialog mode.
+    view: str = "progress"
+    view_page: int = 0
+    notice: str = ""
+    stop_until: float = 0.0
+    steer_prompt: int = 0
     pending_prompt: str = ""
     prompt_deadline: float = 0.0
 
@@ -553,8 +558,12 @@ class Bridge:
         if not self.backend:
             await self.connect(self.project, backend_name=self.backend_name)
 
+    @property
+    def _native_dialog(self):
+        return hasattr(self, "hub") and self.hub.center(self.active_chat).native
+
     def _steer_label(self):
-        if hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+        if self._native_dialog:
             return "补充本轮"
         return "补充指令" if self._active_backend_name() in ("agy", "claude") else "纠正方向"
 
@@ -1361,9 +1370,25 @@ class Bridge:
                 None,
             )
             return await self.tg.result(last or "这段会话还没有公开答复。", self.simple)
+        if op == "run_view":
+            run_id, view, page = arg
+            if not self.run or self.run.id != run_id or mid != self.run.card or self.run.stopping:
+                raise Refused("本轮已结束或正在停止，请查看正式结果。")
+            return await self._view_run(view, page)
         if op == "queue":
             return await self.queue_panel()
         if op in ("dequeue", "promote"):
+            if self._native_dialog:
+                r = self.run
+                if not r or r.card != mid or r.id != arg[0] or r.view != "queue":
+                    raise Refused("队列已变化，请重新查看。")
+                try:
+                    note = await self.take_queued(*arg, op == "promote")
+                except Refused as exc:
+                    return await self._view_run("queue", note=brief(exc, 120))
+                if op == "promote":
+                    return r.card  # supplement() already refreshed this very card
+                return await self._view_run("queue", note=note)
             note = await self.take_queued(*arg, op == "promote")
             return await self.queue_panel(mid, note)
         if op == "timeline":
@@ -1373,31 +1398,34 @@ class Bridge:
         if op == "steer":
             if not self.run or arg != self.run.id:
                 raise Refused("任务已结束。")
-            if self.run.stopping or self.questions.waiting or not self._backend_caps().supports_steer:
+            if (self.run.stopping or self.questions.waiting or not self._backend_caps().supports_steer
+                    or (self._native_dialog and self.run.pending_prompt)):
                 raise Refused("当前任务无法补充指令。")
             result = await self.tg.call("sendMessage", chat_id=self.active_chat,
                 text="补充本轮 · 请回复这条消息。普通消息仍会排队，不会撤销已执行的操作。",
                 reply_markup={"force_reply": True, "input_field_placeholder": "只补充当前任务"})
             self.tg._check_receipt(result, None)
             prompt = result["message_id"]
-            self.steer_prompts = {prompt: arg}
             self.old_steer = [*self.old_steer[-63:], prompt]
             self.db.set("steer_cards", self.old_steer)
+            if self._native_dialog:
+                await self._clear_steer_prompt(self.run)
+                self.run.steer_prompt = prompt
+            self.steer_prompts = {prompt: arg}
             return prompt
-        if op == "stop" and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
-            if not self.run or self.run.id != arg or self.run.stopping:
+        if op == "stop" and self._native_dialog:
+            if not self.run or self.run.id != arg or mid != self.run.card or self.run.stopping:
                 raise Refused("本轮已结束或正在停止。")
-            return await self.panel(
-                f"停止当前任务？将清空 {len(self.queue)} 条排队消息，已完成的操作不会撤销。",
-                [[B("继续运行", "keep_running", arg), B("确认停止", "confirm_stop", arg, "danger")]],
-            )
-        if op in ("confirm_stop", "keep_running"):
-            self.ui.forget(mid)
-            if not self.run or self.run.id != arg:
-                raise Refused("该轮任务已结束，不会影响后续任务。")
-            if op == "confirm_stop":
-                await self.stop(arg)
-            return await self.tg.card("已请求停止。" if op == "confirm_stop" else "已取消停止。", mid=mid)
+            self.run.stop_until = time.monotonic() + 60
+            return await self._view_run("confirm")
+        if op == "confirm_stop":
+            r = self.run
+            run_id, deadline = arg
+            if not r or r.id != run_id or mid != r.card or r.view != "confirm" or r.stop_until != deadline:
+                raise Refused("停止确认已失效。")
+            if time.monotonic() >= deadline:
+                return await self._view_run("progress", note="停止确认已过期，任务继续运行。")
+            return await self.stop(run_id)
         if op == "stop":
             return await self.stop(arg)
         raise Refused("不支持的操作。")
@@ -1466,13 +1494,15 @@ class Bridge:
                         or self.questions.waiting or not self.questions._own_card(reply)):
                     raise Refused("补充指令已失效，未作为新任务发送。")
                 if text.startswith("/"):
+                    if self._native_dialog:
+                        await self._clear_steer_prompt(self.run)
+                        return await self._view_run("progress", note="已取消补充。请单独发送命令。")
                     return await self.tg.card("已取消补充。请单独发送命令。")
-                note = await self.supplement(text)
-                return await self.tg.card(note)
+                return await self._submit_supplement(text)
             if await self.questions.on_message(msg, text):
                 return
             cmd, cmd_arg = parse_command(text, self.bot_username)
-            if not cmd and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
+            if not cmd and self._native_dialog:
                 text = attachments.with_quote(msg, text)
             if cmd == "start":
                 commands = {"menu": "查看当前项目、任务状态和操作", "new": "选择项目，打开新会话"}
@@ -1520,7 +1550,7 @@ class Bridge:
             return await self.command(cmd, cmd_arg, text)
 
     async def media_message(self, msg, album):
-        if not hasattr(self, "hub") or not self.hub.center(self.active_chat).native:
+        if not self._native_dialog:
             raise Refused("当前入口未启用附件接收。")
         if any(self.questions.targets_card(part) for part in (msg, *album)):
             raise Refused("问题卡只能使用原选项或文字作答，附件未提交。")
@@ -1538,7 +1568,7 @@ class Bridge:
             key = self.steer_prompts.pop(parent, None)
             if not self.can_supplement() or self.run.id != key or not self.questions._own_card(reply):
                 raise Refused("本轮补充入口已失效，附件未发送。")
-            return await self.tg.card(await self.supplement(prompt))
+            return await self._submit_supplement(prompt)
         if any(m.get("reply_to_message", {}).get("message_id") in self.old_steer for m in album):
             raise Refused("附件的回复目标不一致，请重新选择。")
         # Captions, including slash-prefixed ones, never enter the command parser.
@@ -1548,11 +1578,9 @@ class Bridge:
         return bool(self.run and not self.run.stopping and not self.run.pending_prompt
                     and not self.questions.waiting and self._backend_caps().supports_steer)
 
-    async def queue_panel(self, mid=None, note=""):
+    def _queued_rows(self):
         lines = [f"后续任务 · {len(self.queue)}/{QUEUE_LIMIT}"]
         rows = []
-        if note:
-            lines.append(note)
         if self.run:
             for i, item in enumerate(self.queue, 1):
                 lines.append(f"{i}. {brief(item, 110)}")
@@ -1564,6 +1592,14 @@ class Bridge:
                     rows.append(buttons)
         if not self.queue:
             lines.append("暂无排队消息。")
+        return lines, rows
+
+    async def queue_panel(self, mid=None, note=""):
+        if self.run and self._native_dialog:
+            return await self._view_run("queue", note=note)
+        lines, rows = self._queued_rows()
+        if note:
+            lines.insert(1, note)
         prior = self.run.queue_card if self.run else None
         result = await self.panel("\n".join(lines), rows, mid or prior or None)
         if self.run:
@@ -1585,10 +1621,16 @@ class Bridge:
             return "已取消排队。"
         return await self.supplement(item)
 
+    @staticmethod
+    def _timeline_lines(r):
+        return [*r.activity.lines(full=True), "最近操作",
+                *(brief(m["display"], 110) for m in r.milestones)]
+
     async def timeline(self, page=0):
+        if self.run and self._native_dialog:
+            return await self._view_run("timeline", page)
         if self.run:
-            lines = [*self.run.activity.lines(full=True), "最近操作",
-                     *(brief(m["display"], 110) for m in self.run.milestones)]
+            lines = self._timeline_lines(self.run)
         else:
             lines = self.last_timeline or self.db.get("timeline", [])
         if not lines:
@@ -1695,9 +1737,17 @@ class Bridge:
             if self.run.stopping or len(self.queue) >= QUEUE_LIMIT:
                 raise Refused("任务正在停止或等待队列已满。")
             self.queue.append(QueuedText(text))
+            if self._native_dialog:
+                r = self.run
+                if r.view == "confirm":
+                    # Never let a confirmation clear more inputs than were shown.
+                    r.view = "progress"
+                    r.notice = "队列已变化，停止操作需重新确认。"
+                else:
+                    r.notice = f"已排队 · 第 {len(self.queue)} 条，当前任务完成后依次处理。"
+                await self.maybe_refresh_run(r, force=True)
+                return r.card
             await self.maybe_refresh_run(self.run)
-            if hasattr(self, "hub") and self.hub.center(self.active_chat).native:
-                return await self.queue_panel(note="将在当前任务完成后依次处理。")
             return await self.tg.card(
                 f"排在当前任务之后：第 {len(self.queue)} 条。"
             )
@@ -1745,10 +1795,75 @@ class Bridge:
         lines.append(stats_line)
         return "\n".join(lines)
 
+    async def _view_run(self, view, page=0, note=""):
+        r = self.run
+        if not r.stopping:
+            r.view, r.view_page, r.notice = view, page, note
+        return await self.show_run(r)
+
+    def _native_rows(self, r):
+        def view(label, name, page=0):
+            return B(label, "run_view", (r.id, name, page))
+
+        if r.stopping:
+            return []
+        if r.view == "confirm":
+            return [[view("继续运行", "progress"),
+                     B("确认停止", "confirm_stop", (r.id, r.stop_until), "danger")]]
+        navigation = []
+        if r.view != "progress":
+            navigation.append(view("返回进度", "progress"))
+        if r.view != "timeline":
+            navigation.append(view("执行记录", "timeline"))
+        if r.view != "queue" and self.queue:
+            navigation.append(view(f"排队 {len(self.queue)} 条", "queue"))
+        controls = []
+        if (not self.questions.waiting and not r.pending_prompt
+                and self._backend_caps().supports_steer):
+            controls.append(B("补充本轮", "steer", r.id))
+        controls.append(B("停止", "stop", r.id, "danger"))
+        return [navigation, controls]
+
+    async def _show_run_detail(self, r, meta, phase):
+        # Telegram edits the original card. All periodic updates honour the
+        # current view, and only the exact original run and queue IDs can mutate it.
+        lines = [f"{self._backend_label()} · {phase}", meta]
+        buttons = []
+        if r.notice:
+            lines.append(r.notice)
+        if r.activity.supplement and r.view != "timeline":
+            lines.append("补充指令 · " + r.activity.supplement)
+        if r.view == "queue":
+            queue_lines, buttons = self._queued_rows()
+            lines.extend(queue_lines)
+        elif r.view == "timeline":
+            entries = self._timeline_lines(r)
+            batch, page, count = paginate(entries, r.view_page, 12)
+            lines.extend([f"执行记录 · {page + 1}/{count} 页", *batch])
+            nav = []
+            if page:
+                nav.append(B("‹ 上页", "run_view", (r.id, "timeline", page-1)))
+            if page+1 < count:
+                nav.append(B("下页 ›", "run_view", (r.id, "timeline", page+1)))
+            if nav:
+                buttons.append(nav)
+        else:
+            lines.append(f"停止当前任务？将清空 {len(self.queue)} 条排队消息，已完成的操作不会撤销。")
+        return await self.panel("\n".join(lines), buttons + self._native_rows(r), r.card)
+
     async def show_run(self, r):
         meta, phase, progress_info, stats_line = self._status_parts(r)
+        native = self._native_dialog
+        r.last_rendered = time.monotonic()
+        r.dirty = False
+        if native and r.card:
+            if r.view == "confirm" and r.last_rendered >= r.stop_until:
+                r.view = "progress"
+                r.notice = "停止确认已过期，任务继续运行。"
+            if r.view != "progress":
+                return await self._show_run_detail(r, meta, phase)
         active_tool = None
-        if r.active_tool_meta:
+        if r.active_tool_meta and not (native and self.questions.waiting):
             _, act_label, act_target = next(reversed(r.active_tool_meta.values()))
             active_tool = (act_label, act_target)
         label = self._backend_label()
@@ -1782,16 +1897,19 @@ class Bridge:
             fallback += "\n\n最近关键动态：\n" + "\n".join(
                 m["display"] for m in key_fallback
             )
-        r.last_rendered = time.monotonic()
-        r.dirty = False
+        if native:
+            if r.notice:
+                blocks.insert(2, presentation.para(r.notice))
+                fallback = r.notice + "\n" + fallback
+            return await self.ui.show(
+                self.epoch, fallback, self._native_rows(r), r.card or None, blocks=blocks,
+            )
         run_btns = [B("查看节点", "run_nodes", r.id)]
         if not r.stopping:
             if self._backend_caps().supports_steer and not self.questions.waiting:
                 run_btns.append(B(self._steer_label(), "steer", r.id))
             run_btns.append(B("停止", "stop", r.id, "danger"))
         details = [B("计划与操作记录", "timeline", r.id)]
-        if self.queue and hasattr(self, "hub") and self.hub.center(self.active_chat).native:
-            details.append(B(f"排队 {len(self.queue)} 条", "queue"))
         return await self.ui.show(
             self.epoch,
             fallback,
@@ -1817,8 +1935,29 @@ class Bridge:
             self.transcript.append(dict(who=who, text=clean(text)[:24000],
                                         at=time.time(), receipt=brief(receipt, 90)))
 
+    async def _clear_steer_prompt(self, r):
+        if r.steer_prompt:
+            mid, r.steer_prompt = r.steer_prompt, 0
+            self.steer_prompts.pop(mid, None)
+            with suppress(TelegramError):
+                await self.tg.call("deleteMessage", chat_id=self.active_chat, message_id=mid)
+
+    async def _submit_supplement(self, text):
+        if not self._native_dialog:
+            return await self.tg.card(await self.supplement(text))
+        r = self.run
+        try:
+            await self.supplement(text)
+        except Refused as exc:
+            await self._view_run("progress", note=brief(exc, 120))
+        finally:
+            await self._clear_steer_prompt(r)
+        return r.card
+
     async def supplement(self, text):
         prompt = await self.run.inputs.prepare(self, text)
+        if self._native_dialog:
+            self.run.notice = ""
         try:
             receipt = await self.backend.steer(prompt)
         except (Refused, OSError):
@@ -1900,6 +2039,7 @@ class Bridge:
         if r.stopping:
             raise Refused("停止请求已发出，请等待引擎确认。")
         r.stopping = True
+        r.view, r.notice = "progress", ""
         self.steer_prompts.clear()
         r.add_milestone(f"■ 收到停止请求，等待 {self._backend_label()} 确认", key="stop")
         self.queue.clear()
@@ -2403,6 +2543,7 @@ class Bridge:
         if not r:
             return
         await self.questions.cancel()
+        await self._clear_steer_prompt(r)
         if r.queue_card:
             self.ui.forget(r.queue_card)
             with suppress(TelegramError):
@@ -2609,6 +2750,7 @@ class Bridge:
             if interrupted:
                 r = self.run
                 self.queue.clear()
+                await self._clear_steer_prompt(r)
                 r.inputs.close()
                 self.run = None
                 self.db.end(r.id, "中断，待核实", cleanup="interrupt")

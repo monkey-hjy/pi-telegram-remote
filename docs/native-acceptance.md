@@ -12,7 +12,8 @@ PY=.venv/bin/python
 "$PY" -B -m unittest discover -s tests -t . -p 'test_native*.py' -v
 for round in 1 2 3; do
   "$PY" -B -m unittest discover -s tests -t . -p 'test_topic*.py' -q
-  "$PY" -B -m unittest -q tests.test_native_dialogs tests.test_miniapp tests.test_center \
+  "$PY" -B -m unittest -q tests.test_native_navigation tests.test_native_workspace \
+    tests.test_native_progress tests.test_topic_titles tests.test_native_dialogs tests.test_miniapp tests.test_center \
     tests.test_progress_protocols tests.test_questions tests.test_dashboard \
     tests.test_agent_questions tests.test_claude_questions tests.test_workspaces tests.test_poll
 done
@@ -98,7 +99,9 @@ check_release() {
 }
 old_pid=$(systemctl show "$UNIT" -p MainPID --value)
 old_inv=$(systemctl show "$UNIT" -p InvocationID --value)
-test -n "$BACKUP" && test ! -e "$BACKUP"
+test -n "$BACKUP"
+test ! -e "$BACKUP"
+test ! -L "$BACKUP"
 test "$(git -C "$NEXT" ls-remote origin "refs/heads/$TARGET" | cut -f1)" = "$NEW"
 test "$(git -C "$NEXT" rev-parse HEAD)" = "$NEW"
 test "$(readlink -f "$ACTIVE")" = "$OLD"
@@ -127,3 +130,7 @@ fi
 | 任务显示待核实 | 投递回执、原生进程和保存记录 | 核实历史后由用户明确操作，不自动补发 |
 | 没收到附件 | 大小、下载返回、模型能力、可写目录 | 分批重发，检查文件是否仍在当前轮次范围内 |
 | 轮询冲突 | 当前服务实例、webhook、重复启动 | 停止候选并复核旧实例，不重置消息位置 |
+
+## 六、本版开发回放记录
+
+在 macOS、Python 3.12 的隔离环境中验证。377 项离线检查中 358 项通过，19 项真实环境可选检查按设计跳过。源码分发包、wheel 安装、资源清单和校验值通过检查。170 项并发及交互用例连续三轮通过。另以真实 Codex、Claude Code 和 Pi 进程配合本地模型服务运行 7 项回环，均通过。原有网页和 Widget 的合成回放通过。未向线上 Bot 试发，未验证真实手机的侧栏折行、通知或客户端对手动改名事件的上报。Agy 图像仅核对适配器协议。

@@ -10,6 +10,8 @@ Run a coding agent on a Mac or Linux host and control it from a private Telegram
 
 ## Native Telegram conversations
 
+The native workspace shows status, engine, project and title in the topic list. A manual rename pauses updates when Telegram delivers the edit event. Use `/title New name` to re-enable them. The home screen provides recent conversations, projects and active tasks. New conversations suggest the last verified selection. Binding an empty topic or submitting a pending message to a previous one requires explicit confirmation. Progress, queue, execution history and stop confirmation share one message.
+
 In native mode, use `/center` to browse engines, projects and the five most recently updated topics per page. Use `/new` to create a private topic, then send text, photos or documents directly to the bot. Unbound messages require explicit confirmation before submission. Use `/queue` to cancel a pending message or bring it into the active turn, and `/timeline` for progress. A selected quote or short excerpt can accompany same-topic replies. Files are temporary per turn, up to 20 MB each, 40 MB per group and 80 MB per turn. Actual vision and document support depend on the CLI and model. See the [deployment guide](docs/topic-replay.md) for switching and rollback.
 
 ## Telegram Mini App
